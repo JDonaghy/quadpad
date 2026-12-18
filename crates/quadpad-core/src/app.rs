@@ -1,11 +1,21 @@
 //! quadpad's app skeleton: one window, one unnamed scratchpad document,
 //! one view, VS Code keys.
 
-use quadraui::app::{Command, EditorInput, EditorWidget, Node, Run, View};
-use quadraui::{AppLogic, Backend, FrameTree, Reaction, Rect, UiEvent, WidgetId};
+use quadraui::app::{Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar};
+use quadraui::{
+    AppLogic, Backend, Color, FrameTree, Reaction, Rect, StatusBarSegment, UiEvent, WidgetId,
+};
 
 /// Addresses the one editor widget quadpad shows.
 const EDITOR_ID: &str = "quadpad:editor";
+
+/// Addresses the status bar shown below the editor.
+const STATUS_BAR_ID: &str = "quadpad:status-bar";
+
+/// Foreground/background used for every status bar segment. Flat colours
+/// for now; a themed status bar is a follow-up.
+const STATUS_FG: Color = Color::rgb(220, 220, 220);
+const STATUS_BG: Color = Color::rgb(0, 90, 158);
 
 /// The scratchpad shown in the window: [`EditorWidget::vscode`] owns the
 /// `quadraui_editor::Editor` session — its one document (opened through
@@ -22,13 +32,55 @@ impl Scratchpad {
             editor: EditorWidget::vscode(EDITOR_ID, ""),
         }
     }
+
+    /// Display name of the active keymap, for the status bar's left
+    /// segment: [`EditorWidget::keymap_name`] reports `"vscode"`/`"vim"`,
+    /// matched here to the display spelling the status bar shows.
+    fn keymap_display_name(&self) -> &'static str {
+        match self.editor.keymap_name() {
+            "vim" => "Vim",
+            _ => "VS Code",
+        }
+    }
+
+    /// The status bar shown below the editor: the active keymap on the
+    /// left, and on the right — least important first, most important
+    /// (the cursor position) last, so a narrow window drops the line
+    /// ending and encoding placeholders before ever touching `Ln`/`Col`
+    /// — an empty encoding segment, an empty line-ending segment (both
+    /// reserved for the encoding/line-ending status to fill in) and
+    /// `Ln N, Col M`.
+    fn status_bar_node<M: 'static>(&self) -> Node<M> {
+        let pos = self
+            .editor
+            .selections()
+            .map(|s| s.primary().head)
+            .unwrap_or_default();
+        let segment = |text: String| StatusBarSegment {
+            text,
+            fg: STATUS_FG,
+            bg: STATUS_BG,
+            bold: false,
+            action_id: None,
+        };
+        status_bar(
+            [segment(format!(" {} ", self.keymap_display_name()))],
+            [
+                segment(String::new()),
+                segment(String::new()),
+                segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1)),
+            ],
+        )
+        .id(STATUS_BAR_ID)
+        .content()
+    }
 }
 
 impl View for Scratchpad {
     type Msg = EditorInput;
 
     fn view(&self) -> Node<Self::Msg> {
-        self.editor.node(|input| input)
+        column([self.editor.node(|input| input), self.status_bar_node()])
     }
 
     fn update(&mut self, msg: Self::Msg) -> Command {
