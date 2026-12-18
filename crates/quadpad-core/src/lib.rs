@@ -4,8 +4,12 @@
 //! binaries are thin wiring around it.
 
 mod app;
+mod encoding;
 
 pub use app::{QuadpadApp, TAB_BAR_ID};
+pub use encoding::{
+    DecodeError, DecodedText, Encoding, LineEnding, LineEndingSummary, LineEndings, decode, encode,
+};
 
 /// The application's display name.
 pub const APP_NAME: &str = "quadpad";
