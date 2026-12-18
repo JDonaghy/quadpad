@@ -5,9 +5,11 @@ use quadraui::app::{
     Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, widget,
 };
 use quadraui::{
-    AppLogic, Backend, Color, FrameTree, Key, Modifiers, Reaction, Rect, StatusBarSegment, TabBar,
-    TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
+    AppLogic, Backend, Color, FrameTree, Key, Modifiers, Reaction, Rect, StatusBarEvent,
+    StatusBarSegment, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
 };
+
+use crate::encoding::{Encoding, LineEndings};
 
 /// Whether `event` is a tab-bar click (activate or close) that
 /// [`quadraui`]'s runtime already moved keyboard focus away from the
@@ -40,6 +42,10 @@ pub const TAB_BAR_ID: &str = "quadpad:tabs";
 /// Addresses the status bar shown below the editor.
 const STATUS_BAR_ID: &str = "quadpad:status-bar";
 
+/// Addresses the status bar's line-ending segment: clicking it cycles
+/// the active tab's line ending (CRLF → LF → CR → CRLF).
+const LINE_ENDING_ACTION_ID: &str = "quadpad:status:line-ending";
+
 /// Foreground/background used for every status bar segment. Flat colours
 /// for now; a themed status bar is a follow-up.
 const STATUS_FG: Color = Color::rgb(220, 220, 220);
@@ -53,12 +59,20 @@ const UNTITLED: &str = "Untitled";
 /// tab's.
 struct Tab {
     editor: EditorWidget,
+    /// UTF-8 for every tab today — there is no open-file flow yet to hand
+    /// this a decoded [`crate::encoding::DecodedText::encoding`].
+    encoding: Encoding,
+    /// This tab's line-ending state. Kept in sync with the document's
+    /// line count after every edit — see [`Scratchpad::update`].
+    line_endings: LineEndings,
 }
 
 impl Tab {
     fn new() -> Self {
         Self {
             editor: EditorWidget::vscode(EDITOR_ID, ""),
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings::new_for_platform(),
         }
     }
 
@@ -67,11 +81,24 @@ impl Tab {
     /// the tab's opening state. [`quadraui_editor::Document::can_undo`]
     /// is exactly that — no undo history means no edit has stuck.
     fn is_modified(&self) -> bool {
+        self.document().is_some_and(|doc| doc.can_undo())
+    }
+
+    /// The active document behind this tab's single view, if the session
+    /// still holds both — always `Some` in practice, since nothing in
+    /// this crate ever removes a tab's own view or document.
+    fn document(&self) -> Option<&quadraui_editor::Document> {
         let session = self.editor.session();
         session
             .view(self.editor.view_id())
             .and_then(|view| session.document(view.document()))
-            .is_some_and(|doc| doc.can_undo())
+    }
+
+    /// Keeps [`Self::line_endings`]'s per-break count matching the
+    /// document's current line count — called after every edit.
+    fn resync_line_endings(&mut self) {
+        let line_count = self.document().map(|doc| doc.line_count()).unwrap_or(1);
+        self.line_endings.sync_line_breaks(line_count);
     }
 }
 
@@ -90,6 +117,9 @@ enum ScratchpadMsg {
     /// Ctrl+Tab / Ctrl+Shift+Tab: cycle the active tab by this many
     /// positions, wrapping at both ends.
     CycleTab(isize),
+    /// Clicking the status bar's line-ending segment: cycles the active
+    /// tab's ending CRLF → LF → CR → CRLF.
+    CycleLineEnding,
 }
 
 /// The tab strip and editor shown in the window: one [`Tab`] per
@@ -244,34 +274,43 @@ impl Scratchpad {
 
     /// The status bar shown below the editor: the active keymap on the
     /// left, and on the right — least important first, most important
-    /// (the cursor position) last, so a narrow window drops the line
-    /// ending and encoding placeholders before ever touching `Ln`/`Col`
-    /// — an empty encoding segment, an empty line-ending segment (both
-    /// reserved for the encoding/line-ending status to fill in) and
-    /// `Ln N, Col M`.
-    fn status_bar_node<M: 'static>(&self) -> Node<M> {
-        let pos = self
-            .active_tab()
+    /// (the cursor position) last, so a narrow window drops the encoding
+    /// and line-ending segments before ever touching `Ln`/`Col` —
+    /// encoding, the (clickable) line-ending summary, and `Ln N, Col M`.
+    fn status_bar_node(&self) -> Node<ScratchpadMsg> {
+        let tab = self.active_tab();
+        let pos = tab
             .editor
             .selections()
             .map(|s| s.primary().head)
             .unwrap_or_default();
-        let segment = |text: String| StatusBarSegment {
+        let segment = |text: String, action_id: Option<WidgetId>| StatusBarSegment {
             text,
             fg: STATUS_FG,
             bg: STATUS_BG,
             bold: false,
-            action_id: None,
+            action_id,
         };
         status_bar(
-            [segment(format!(" {} ", self.keymap_display_name()))],
+            [segment(format!(" {} ", self.keymap_display_name()), None)],
             [
-                segment(String::new()),
-                segment(String::new()),
-                segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1)),
+                segment(format!(" {} ", tab.encoding.label()), None),
+                segment(
+                    format!(" {} ", tab.line_endings.summary().label()),
+                    Some(WidgetId::new(LINE_ENDING_ACTION_ID)),
+                ),
+                segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
             ],
         )
         .id(STATUS_BAR_ID)
+        .on(|id, event| match event {
+            UiEvent::StatusBar(bar_id, StatusBarEvent::SegmentClicked { id: seg_id })
+                if *bar_id == id && *seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) =>
+            {
+                Some(ScratchpadMsg::CycleLineEnding)
+            }
+            _ => None,
+        })
         .content()
     }
 }
@@ -290,7 +329,9 @@ impl View for Scratchpad {
     fn update(&mut self, msg: Self::Msg) -> Command {
         match msg {
             ScratchpadMsg::Editor(input) => {
-                self.active_tab_mut().editor.update(input);
+                let tab = self.active_tab_mut();
+                tab.editor.update(input);
+                tab.resync_line_endings();
             }
             ScratchpadMsg::TabActivated(index) => self.activate(index),
             ScratchpadMsg::TabClosed(index) => {
@@ -301,6 +342,11 @@ impl View for Scratchpad {
                 self.close_tab(self.active);
             }
             ScratchpadMsg::CycleTab(delta) => self.cycle(delta),
+            ScratchpadMsg::CycleLineEnding => {
+                let tab = self.active_tab_mut();
+                let next = tab.line_endings.default_ending().next();
+                tab.line_endings.convert_to(next);
+            }
         }
         Command::None
     }
@@ -431,5 +477,29 @@ mod tests {
             pad.active, 2,
             "cycling before the first tab wraps to the last"
         );
+    }
+
+    #[test]
+    fn typing_enter_grows_the_tracked_line_breaks() {
+        let mut pad = Scratchpad::new();
+        assert_eq!(pad.active_tab().line_endings.observed().len(), 0);
+        pad.update(ScratchpadMsg::Editor(EditorInput::key(
+            Key::Named(quadraui::NamedKey::Enter),
+            Modifiers::default(),
+        )));
+        assert_eq!(
+            pad.active_tab().line_endings.observed().len(),
+            1,
+            "a typed Enter should be tracked as one line break"
+        );
+    }
+
+    #[test]
+    fn cycle_line_ending_message_converts_the_active_tab() {
+        let mut pad = Scratchpad::new();
+        let before = pad.active_tab().line_endings.summary();
+        pad.update(ScratchpadMsg::CycleLineEnding);
+        let after = pad.active_tab().line_endings.summary();
+        assert_ne!(before, after, "cycling should change the summary");
     }
 }
