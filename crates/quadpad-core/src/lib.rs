@@ -5,7 +5,7 @@
 
 mod app;
 
-pub use app::QuadpadApp;
+pub use app::{QuadpadApp, TAB_BAR_ID};
 
 /// The application's display name.
 pub const APP_NAME: &str = "quadpad";
