@@ -1,0 +1,10 @@
+[package]
+name = "quadpad-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Backend-neutral core of quadpad, a Notepad-style editor built on quadraui"
+
+[dependencies]
