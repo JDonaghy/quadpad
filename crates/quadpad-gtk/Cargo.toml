@@ -1,0 +1,16 @@
+[package]
+name = "quadpad-gtk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "quadpad: GTK4 window (Linux)"
+
+[[bin]]
+name = "quadpad"
+path = "src/main.rs"
+
+[dependencies]
+quadraui = { workspace = true, features = ["gtk"] }
+quadpad-core = { workspace = true }

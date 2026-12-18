@@ -30,7 +30,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace
+      # quadpad-gtk needs GTK4, which this runner doesn't have, and a
+      # macOS binary is out of scope for now — see quadpad-core's own
+      # backend-neutral build above for the cross-platform coverage.
+      - run: cargo build -p quadpad-core
 
   windows:
     name: build (Windows)
@@ -40,4 +43,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace
+      # Same reasoning as the macOS job above: quadpad-gtk is Linux-only
+      # for now.
+      - run: cargo build -p quadpad-core
