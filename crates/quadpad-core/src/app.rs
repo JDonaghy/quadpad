@@ -9,13 +9,27 @@ use quadraui::{
     TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
 };
 
+/// Whether `event` is a tab-bar click (activate or close) that
+/// [`quadraui`]'s runtime already moved keyboard focus away from the
+/// editor for — see [`QuadpadApp::handle`].
+fn moves_focus_off_editor(event: &UiEvent) -> bool {
+    matches!(
+        event,
+        UiEvent::TabBar(id, TabBarEvent::TabActivated { .. } | TabBarEvent::TabClosed { .. })
+            if *id == WidgetId::new(TAB_BAR_ID)
+    )
+}
+
 /// Addresses the editor widget for whichever tab is active. Every tab's
 /// `EditorWidget` is built with this same id: only the active tab's is
 /// ever placed in the view tree, so there is never a collision, and
 /// reusing one id means the backend's keyboard focus (set once, in
-/// [`QuadpadApp::setup`]) survives a tab switch untouched — the newly
-/// active tab is already the widget that id resolves to on the next
-/// frame.
+/// [`QuadpadApp::setup`]) survives a Ctrl+Tab/Ctrl+N tab switch untouched
+/// — the newly active tab is already the widget that id resolves to on
+/// the next frame. A tab-bar *click* is the one case this doesn't cover
+/// on its own: `TabBar::handle` moves keyboard focus to the tab strip
+/// itself, so [`QuadpadApp::handle`] hands it back to this id after
+/// every `TabActivated`/`TabClosed`.
 const EDITOR_ID: &str = "quadpad:editor";
 
 /// Addresses the tab strip shown above the editor — exported so a
@@ -208,9 +222,11 @@ impl Scratchpad {
 
     /// Ctrl+N, Ctrl+W and Ctrl+Tab/Ctrl+Shift+Tab, matched here — on the
     /// tab strip's own leaf, which [`Scratchpad::view`] places ahead of
-    /// the editor's — because a focused [`EditorWidget::node`] claims
-    /// *every* `KeyPressed` event outright, so a handler placed after it
-    /// in the tree never sees these at all.
+    /// the editor's in [`Run::handle`]'s sibling-leaf scan — because a
+    /// focused [`EditorWidget::node`] claims every `KeyPressed` event
+    /// outright, so a handler placed after it in that scan never sees
+    /// these at all. It also fires while the tab bar itself is focused,
+    /// which is a plus, not just a workaround for the scan order.
     fn global_shortcut(key: &Key, modifiers: Modifiers) -> Option<ScratchpadMsg> {
         if let Some(delta) = Workspace::cycle_delta(key, modifiers) {
             return Some(ScratchpadMsg::CycleTab(delta));
@@ -329,7 +345,12 @@ impl AppLogic for QuadpadApp {
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
-        AppLogic::handle(&mut self.run, event, backend)
+        let restore_focus = moves_focus_off_editor(&event);
+        let reaction = AppLogic::handle(&mut self.run, event, backend);
+        if restore_focus {
+            backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+        }
+        reaction
     }
 
     fn frame_tree(&self, area: Self::AreaId) -> FrameTree {

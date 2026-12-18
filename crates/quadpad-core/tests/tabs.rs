@@ -41,9 +41,9 @@ impl<A: AppLogic> TabCenter for GtkDriver<A> {
     }
 }
 
-/// Ctrl+N — no modifier-carrying helper for it exists on
-/// [`ConformanceDriver`] itself (only `ctrl_char`/`press_named`), so this
-/// goes through [`DriverInput::dispatch`] directly, which every
+/// Ctrl+Tab / Ctrl+Shift+Tab — no modifier-carrying `Tab` helper exists
+/// on [`ConformanceDriver`] itself (only `ctrl_char`/`press_named`), so
+/// this goes through [`DriverInput::dispatch`] directly, which every
 /// conformance driver also implements.
 fn ctrl_tab<D: DriverInput>(d: &mut D, shift: bool) {
     d.dispatch(UiEvent::KeyPressed {
@@ -93,29 +93,43 @@ fn ctrl_n_then_typing_shows_two_tabs_with_only_the_new_tabs_text() {
 }
 
 /// Clicking the first tab shows its own text again: each tab keeps its
-/// own text independently of whichever tab is active.
+/// own text independently of whichever tab is active. The click also
+/// moves quadraui's own keyboard focus onto the tab strip (`TabBar`'s
+/// `handle` requests it), so this types right after the click too —
+/// confirming `QuadpadApp::handle` hands focus back to the editor rather
+/// than leaving the next keystroke stranded on the tab strip.
 fn clicking_the_first_tab_restores_its_text<D: ConformanceDriver + DriverInput + TabCenter>(
     d: &mut D,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     d.type_text("one");
     ConformanceDriver::ctrl_char(d, 'n');
     d.type_text("two");
     let (x, y) = d.nth_tab_center(0).expect("the first tab is painted");
     d.click(x, y);
-    (d.screen_has("one"), d.screen_has("two"))
+    let (has_one, has_two) = (d.screen_has("one"), d.screen_has("two"));
+    d.type_text("X");
+    (has_one, has_two, d.screen_has("oneX"))
 }
 
 #[test]
 fn clicking_the_first_tab_shows_its_original_text() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
-    let (has_one, has_two) = clicking_the_first_tab_restores_its_text(&mut tui);
+    let (has_one, has_two, typed_after_click) = clicking_the_first_tab_restores_its_text(&mut tui);
     assert!(has_one, "TUI: the first tab's own text should be back");
     assert!(!has_two, "TUI: the second tab's text should not show");
+    assert!(
+        typed_after_click,
+        "TUI: typing right after a tab click should still reach the editor"
+    );
 
     let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
-    let (has_one, has_two) = clicking_the_first_tab_restores_its_text(&mut gtk);
+    let (has_one, has_two, typed_after_click) = clicking_the_first_tab_restores_its_text(&mut gtk);
     assert!(has_one, "GTK: the first tab's own text should be back");
     assert!(!has_two, "GTK: the second tab's text should not show");
+    assert!(
+        typed_after_click,
+        "GTK: typing right after a tab click should still reach the editor"
+    );
 }
 
 /// Ctrl+W closes an unmodified tab, and refuses when the active tab has
@@ -175,24 +189,40 @@ fn modified_marker_appears_after_an_edit_and_disappears_after_undo() {
 }
 
 /// Ctrl+Tab cycles the active tab even though the editor holds keyboard
-/// focus — TUI-only: `ConformanceDriver` has no modifier-carrying `Tab`
-/// press helper, so this goes through `TuiDriver`'s own `DriverInput`
-/// directly rather than being written generically.
+/// focus. `ConformanceDriver` has no modifier-carrying `Tab` press
+/// helper, so [`ctrl_tab`] goes through [`DriverInput::dispatch`]
+/// directly — which both drivers implement, so this still runs
+/// generically over both.
+fn ctrl_tab_cycles_the_active_tab<D: ConformanceDriver + DriverInput>(d: &mut D) -> (bool, bool) {
+    d.type_text("one");
+    ConformanceDriver::ctrl_char(d, 'n');
+    d.type_text("two");
+    assert!(d.screen_has("two"));
+
+    ctrl_tab(d, false);
+    let back_to_tab_0 = d.screen_has("one") && !d.screen_has("two");
+
+    ctrl_tab(d, true);
+    let back_to_tab_1 = d.screen_has("two");
+
+    (back_to_tab_0, back_to_tab_1)
+}
+
 #[test]
-fn ctrl_tab_cycles_the_active_tab_on_tui() {
+fn ctrl_tab_cycles_the_active_tab_on_both_drivers() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
-    tui.type_text("one");
-    tui.ctrl_char('n');
-    tui.type_text("two");
-    assert!(tui.screen_has("two"));
-
-    ctrl_tab(&mut tui, false);
-    assert!(tui.screen_has("one"), "Ctrl+Tab should cycle back to tab 0");
-    assert!(!tui.screen_has("two"));
-
-    ctrl_tab(&mut tui, true);
+    let (back_to_tab_0, back_to_tab_1) = ctrl_tab_cycles_the_active_tab(&mut tui);
+    assert!(back_to_tab_0, "TUI: Ctrl+Tab should cycle back to tab 0");
     assert!(
-        tui.screen_has("two"),
-        "Ctrl+Shift+Tab should cycle back to tab 1"
+        back_to_tab_1,
+        "TUI: Ctrl+Shift+Tab should cycle back to tab 1"
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (back_to_tab_0, back_to_tab_1) = ctrl_tab_cycles_the_active_tab(&mut gtk);
+    assert!(back_to_tab_0, "GTK: Ctrl+Tab should cycle back to tab 0");
+    assert!(
+        back_to_tab_1,
+        "GTK: Ctrl+Shift+Tab should cycle back to tab 1"
     );
 }
