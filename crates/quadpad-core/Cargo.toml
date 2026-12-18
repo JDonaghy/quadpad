@@ -8,3 +8,15 @@ publish.workspace = true
 description = "Backend-neutral core of quadpad, a Notepad-style editor built on quadraui"
 
 [dependencies]
+# No backend feature enabled here: `quadraui::app::{View, Run, AppLogic}`
+# and `quadraui::app::EditorWidget` are unconditional. A platform binary
+# (`quadpad-gtk`) is the one place that turns on a concrete backend
+# feature (`gtk`); this crate stays backend-neutral so it builds
+# anywhere, including macOS and Windows, with no native UI libraries.
+quadraui = { workspace = true }
+quadraui-editor = { workspace = true }
+
+[dev-dependencies]
+# Black-box tests drive the app through both headless conformance
+# drivers, which only exist behind these two feature flags.
+quadraui = { workspace = true, features = ["tui", "gtk"] }

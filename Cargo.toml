@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+default-members = ["crates/quadpad-core"]
 
 [workspace.package]
 version = "0.0.1"
@@ -8,3 +9,18 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/JDonaghy/quadpad"
 publish = false
+
+[workspace.dependencies]
+# quadraui and its editor crates, pinned to ONE git revision shared by
+# every crate below. They are all published from the same upstream repo
+# and must move together: never bump one without the others, and never
+# move this rev except as its own deliberate commit (quadraui `develop`
+# tip when quadpad#2 was drafted). The pin moves to crates.io versions
+# once quadraui reaches its MVP release.
+quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "e79bbcde395f8577c6ec74a2b72dbe65c423a45a" }
+quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "e79bbcde395f8577c6ec74a2b72dbe65c423a45a" }
+quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "e79bbcde395f8577c6ec74a2b72dbe65c423a45a" }
+quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "e79bbcde395f8577c6ec74a2b72dbe65c423a45a" }
+quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "e79bbcde395f8577c6ec74a2b72dbe65c423a45a" }
+
+quadpad-core = { path = "crates/quadpad-core" }

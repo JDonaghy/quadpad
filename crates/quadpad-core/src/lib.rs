@@ -3,6 +3,10 @@
 //! The application logic, view state and persistence live here. Platform
 //! binaries are thin wiring around it.
 
+mod app;
+
+pub use app::QuadpadApp;
+
 /// The application's display name.
 pub const APP_NAME: &str = "quadpad";
 
