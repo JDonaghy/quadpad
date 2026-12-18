@@ -1,0 +1,18 @@
+[package]
+name = "quadpad-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "quadpad: native macOS window"
+
+[[bin]]
+name = "quadpad"
+path = "src/main.rs"
+
+[dependencies]
+quadpad-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+quadraui = { workspace = true, features = ["macos"] }
