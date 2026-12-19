@@ -228,10 +228,14 @@ fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
 
 /// Restarting with a modified file-backed tab restores not just its
 /// unsaved text but its modified marker too: the restored tab still
-/// shows the dirty dot, and Ctrl+W still refuses to close it — the same
-/// as it would have before the restart — rather than discarding the
-/// edit into a buffer file about to be pruned while the real file on
-/// disk keeps its old content.
+/// shows the dirty dot, and Ctrl+W still shows a save prompt for it —
+/// the same as it would have before the restart — rather than
+/// discarding the edit into a buffer file about to be pruned while the
+/// real file on disk keeps its old content. No dialog events are
+/// queued, so the prompt resolves via the synthesized Escape
+/// (`TuiDriver`'s own default — see its doc) straight to Cancel, the
+/// same observable effect "refuses to close" had before this prompt
+/// existed.
 #[test]
 fn restart_restores_the_modified_marker_so_ctrl_w_still_refuses_to_close() {
     let data_dir = tempfile::tempdir().expect("persistence data dir");
@@ -258,7 +262,8 @@ fn restart_restores_the_modified_marker_so_ctrl_w_still_refuses_to_close() {
     restored.ctrl_char('w');
     assert!(
         restored.screen_has("edited but never saved"),
-        "Ctrl+W must refuse to close a tab restored with unsaved edits:\n{}",
+        "Ctrl+W's save prompt, resolved to Cancel, must leave a tab \
+         restored with unsaved edits open:\n{}",
         restored.screen()
     );
     assert_eq!(

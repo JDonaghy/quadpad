@@ -106,6 +106,13 @@ const FIND_REPLACE_ID: &str = "quadpad:find-replace";
 /// the active tab's line ending (CRLF → LF → CR → CRLF).
 const LINE_ENDING_ACTION_ID: &str = "quadpad:status:line-ending";
 
+/// Button ids for [`QuadpadApp::confirm_close`]'s Save/Don't Save/Cancel
+/// prompt — compared against [`quadraui::MessageDialogChoice`] rather
+/// than matched by label, so a future relabel can't desync the choice.
+const CLOSE_SAVE_BUTTON_ID: &str = "quadpad:dialog:close:save";
+const CLOSE_DONT_SAVE_BUTTON_ID: &str = "quadpad:dialog:close:dont-save";
+const CLOSE_CANCEL_BUTTON_ID: &str = "quadpad:dialog:close:cancel";
+
 /// Foreground/background used for every status bar segment. Flat colours
 /// for now; a themed status bar is a follow-up.
 const STATUS_FG: Color = Color::rgb(220, 220, 220);
@@ -527,9 +534,9 @@ enum ScratchpadMsg {
 
 /// The tab strip and editor shown in the window: one [`Tab`] per
 /// scratchpad, exactly one active, switched/closed/created with
-/// Ctrl+Tab/clicking/Ctrl+W/Ctrl+N. Closing a modified tab is refused —
-/// see [`Scratchpad::close_tab`] — until a save prompt exists, so no
-/// text is ever discarded silently.
+/// Ctrl+Tab/clicking/Ctrl+W/Ctrl+N. [`Scratchpad::close_tab`] refuses a
+/// modified tab outright — [`QuadpadApp::request_close_tab`] is what
+/// asks to save first instead, so no text is ever discarded silently.
 struct Scratchpad {
     tabs: Vec<Tab>,
     active: usize,
@@ -662,17 +669,46 @@ impl Scratchpad {
         self.active = next as usize;
     }
 
+    /// Whether the tab at `index` exists and has unsaved edits —
+    /// [`QuadpadApp::request_close_tab`]'s check for whether a close
+    /// needs to ask first. `false` for an out-of-range `index`, the same
+    /// as [`Self::close_tab`]'s own bounds check, so a caller never has
+    /// to check bounds twice.
+    fn tab_is_modified(&self, index: usize) -> bool {
+        self.tabs.get(index).is_some_and(Tab::is_modified)
+    }
+
     /// Closes the tab at `index`, unless it is the last remaining tab or
-    /// its buffer has unsaved edits — refusing a modified close is
-    /// deliberate until a save prompt exists, so no text is ever
-    /// discarded silently. Returns whether the tab closed.
+    /// its buffer has unsaved edits — refusing a modified close is what
+    /// sends a click or Ctrl+W through
+    /// [`QuadpadApp::request_close_tab`]'s save prompt instead, rather
+    /// than discarding text silently. Returns whether the tab closed.
     ///
     /// Closing the active tab activates whichever tab slid into its
     /// index (its right-hand neighbour, or — when it was last — the new
     /// last tab, its left-hand neighbour), the same close-neighbour rule
     /// `quadraui::Workspace` documents.
     fn close_tab(&mut self, index: usize) -> bool {
-        if index >= self.tabs.len() || self.tabs.len() <= 1 || self.tabs[index].is_modified() {
+        self.close_tab_inner(index, false)
+    }
+
+    /// [`Self::close_tab`], but closes a modified tab too — for after
+    /// [`QuadpadApp::request_close_tab`]'s save prompt has already
+    /// resolved (Don't Save discards the edit outright; Save calls this
+    /// only once the write itself succeeded). The last-remaining-tab
+    /// refusal still applies: quadpad always keeps at least one tab open.
+    fn force_close_tab(&mut self, index: usize) -> bool {
+        self.close_tab_inner(index, true)
+    }
+
+    /// [`Self::close_tab`]/[`Self::force_close_tab`]'s shared body —
+    /// `force` skips the modified check the plain, prompt-free close
+    /// still enforces.
+    fn close_tab_inner(&mut self, index: usize, force: bool) -> bool {
+        if index >= self.tabs.len() || self.tabs.len() <= 1 {
+            return false;
+        }
+        if !force && self.tabs[index].is_modified() {
             return false;
         }
         self.tabs.remove(index);
@@ -921,6 +957,15 @@ impl FindState {
             anchor: Pos::new(0, 0),
         }
     }
+}
+
+/// What [`QuadpadApp::confirm_close`]'s Save/Don't Save/Cancel prompt
+/// resolved to, for [`QuadpadApp::request_close_tab`] to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveChoice {
+    Save,
+    DontSave,
+    Cancel,
 }
 
 /// `quadpad-core`'s `quadraui::AppLogic`: one window, one tab strip.
@@ -1282,9 +1327,41 @@ impl QuadpadApp {
         match key {
             Key::Char(c) if c.eq_ignore_ascii_case(&'o') => Some(self.open_file(backend)),
             Key::Char(c) if modifiers.shift && c.eq_ignore_ascii_case(&'s') => {
-                Some(self.save_active_as(backend))
+                self.save_active_as(backend);
+                Some(Reaction::Redraw)
             }
-            Key::Char(c) if c.eq_ignore_ascii_case(&'s') => Some(self.save_active(backend)),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'s') => {
+                self.save_active(backend);
+                Some(Reaction::Redraw)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ctrl+W on a modified tab: asks whether to save, through
+    /// [`Self::request_close_tab`]. `None` for every other key (including
+    /// Ctrl+W on a tab with no unsaved edits), so the caller falls back
+    /// to [`Scratchpad::global_shortcut`]'s own unconditional close —
+    /// intercepted here, ahead of it, for the same reason
+    /// [`Self::file_shortcut`]/[`Self::find_shortcut`] already are:
+    /// neither the tab strip nor a focused [`EditorWidget`] has a
+    /// [`Backend`] to show a dialog through.
+    fn close_shortcut(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        backend: &mut dyn Backend,
+    ) -> Option<Reaction> {
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        if !ctrl {
+            return None;
+        }
+        match key {
+            Key::Char(c)
+                if c.eq_ignore_ascii_case(&'w') && self.run.tab_is_modified(self.run.active) =>
+            {
+                Some(self.request_close_tab(self.run.active, backend))
+            }
             _ => None,
         }
     }
@@ -1348,13 +1425,14 @@ impl QuadpadApp {
 
     /// Ctrl+S: writes the active tab straight to its own file if it has
     /// one, else falls back to [`Self::save_active_as`] — there is
-    /// nowhere else a brand new scratchpad could save to.
-    fn save_active(&mut self, backend: &mut dyn Backend) -> Reaction {
+    /// nowhere else a brand new scratchpad could save to. Returns
+    /// whether the write actually happened — [`Self::request_close_tab`]'s
+    /// Save choice needs to know, since a failed write or a cancelled
+    /// Save As must leave the tab open rather than close over a save
+    /// that never landed.
+    fn save_active(&mut self, backend: &mut dyn Backend) -> bool {
         match self.run.active_tab().path.clone() {
-            Some(path) => {
-                self.write_active_to(backend, path);
-                Reaction::Redraw
-            }
+            Some(path) => self.write_active_to(backend, path),
             None => self.save_active_as(backend),
         }
     }
@@ -1362,8 +1440,9 @@ impl QuadpadApp {
     /// Ctrl+Shift+S: always shows a save dialog, seeded with the active
     /// tab's current file name if it has one, and writes to wherever the
     /// user picks — even a tab that already has a file. A cancelled
-    /// dialog leaves the tab untouched.
-    fn save_active_as(&mut self, backend: &mut dyn Backend) -> Reaction {
+    /// dialog leaves the tab untouched and returns `false`, the same as
+    /// a write that failed.
+    fn save_active_as(&mut self, backend: &mut dyn Backend) -> bool {
         let initial_filename = self
             .run
             .active_tab()
@@ -1375,27 +1454,120 @@ impl QuadpadApp {
             initial_filename,
             ..Default::default()
         };
-        if let Some(path) = backend.services().show_file_save_dialog(opts) {
-            self.write_active_to(backend, path);
+        match backend.services().show_file_save_dialog(opts) {
+            Some(path) => self.write_active_to(backend, path),
+            None => false,
         }
-        Reaction::Redraw
     }
 
     /// [`Self::save_active`]/[`Self::save_active_as`]'s shared write: a
     /// failed write (parent directory gone, permissions) leaves the
     /// tab's own state untouched rather than claiming a save that
     /// didn't happen, and shows a message dialog so the user isn't left
-    /// guessing why Ctrl+S did nothing.
-    fn write_active_to(&mut self, backend: &mut dyn Backend, path: PathBuf) {
+    /// guessing why Ctrl+S did nothing. Returns whether the write
+    /// succeeded.
+    fn write_active_to(&mut self, backend: &mut dyn Backend, path: PathBuf) -> bool {
         let bytes = self.run.active_tab().encode_bytes();
         match persistence::save_file(&path, &bytes) {
-            Ok(()) => self.run.active_tab_mut().mark_saved(path),
-            Err(err) => show_error_dialog(
-                backend,
-                "Can't save file",
-                format!("{} couldn't be saved: {err}", path.display()),
-            ),
+            Ok(()) => {
+                self.run.active_tab_mut().mark_saved(path);
+                true
+            }
+            Err(err) => {
+                show_error_dialog(
+                    backend,
+                    "Can't save file",
+                    format!("{} couldn't be saved: {err}", path.display()),
+                );
+                false
+            }
         }
+    }
+
+    /// Ctrl+W/a tab-bar close click on a modified tab: asks Save/Don't
+    /// Save/Cancel through a native message dialog, per CLAUDE.md's
+    /// "closing a tab asks whether to save". `Save` is the default
+    /// button (Enter alone resolves it) and `Cancel` is the cancel
+    /// button (Escape resolves to it too), matching Notepad's own
+    /// three-way prompt. Returns `Cancel` for a dismissed dialog with no
+    /// recognizable choice — the same safe default as an explicit
+    /// Cancel click.
+    fn confirm_close(&self, backend: &mut dyn Backend, tab_name: &str) -> SaveChoice {
+        let save_id = WidgetId::new(CLOSE_SAVE_BUTTON_ID);
+        let dont_save_id = WidgetId::new(CLOSE_DONT_SAVE_BUTTON_ID);
+        let choice = backend
+            .services()
+            .show_message_dialog(MessageDialogOptions {
+                title: "Save changes?".to_string(),
+                body: format!("Do you want to save changes to {tab_name}?"),
+                buttons: vec![
+                    MessageDialogButton {
+                        id: save_id,
+                        label: "Save".to_string(),
+                        is_default: true,
+                        is_cancel: false,
+                        spec: None,
+                    },
+                    MessageDialogButton {
+                        id: dont_save_id,
+                        label: "Don't Save".to_string(),
+                        is_default: false,
+                        is_cancel: false,
+                        spec: None,
+                    },
+                    MessageDialogButton {
+                        id: WidgetId::new(CLOSE_CANCEL_BUTTON_ID),
+                        label: "Cancel".to_string(),
+                        is_default: false,
+                        is_cancel: true,
+                        spec: None,
+                    },
+                ],
+                severity: None,
+            });
+        match choice {
+            Some(id) if id == save_id => SaveChoice::Save,
+            Some(id) if id == dont_save_id => SaveChoice::DontSave,
+            _ => SaveChoice::Cancel,
+        }
+    }
+
+    /// Ctrl+W (via [`Self::close_shortcut`]) or a tab-bar close click
+    /// (via [`Self::handle`]'s own `TabBarEvent::TabClosed` interception)
+    /// on the tab at `index`: both callers only reach this once
+    /// [`Scratchpad::tab_is_modified`] is already true, but it is
+    /// checked again here too, so closing a tab that turns out to be
+    /// clean (or already gone) just closes it outright with no prompt.
+    ///
+    /// Activates `index` before prompting, so the prompt's `tab_name`
+    /// and — on `Save` — [`Self::save_active`]'s own target are both
+    /// this tab, not whatever was active before the close was requested.
+    /// `Cancel` leaves the tab (and the active tab) exactly as they
+    /// were; `Don't Save` discards the edit via [`Scratchpad::force_close_tab`]
+    /// — permanently, since nothing but a save ever wrote it anywhere
+    /// durable; `Save` only closes once [`Self::save_active`] reports the
+    /// write actually landed, so a failed write or a cancelled Save As
+    /// (an unnamed scratchpad with nowhere else to go) leaves the tab
+    /// open rather than discarding it on a save that never happened.
+    fn request_close_tab(&mut self, index: usize, backend: &mut dyn Backend) -> Reaction {
+        if !self.run.tab_is_modified(index) {
+            self.run.close_tab(index);
+            return Reaction::Redraw;
+        }
+        self.run.activate(index);
+        let tab_name = self.run.active_tab().display_name();
+        match self.confirm_close(backend, &tab_name) {
+            SaveChoice::Cancel => {}
+            SaveChoice::DontSave => {
+                self.run.force_close_tab(index);
+            }
+            SaveChoice::Save => {
+                if self.save_active(backend) {
+                    self.run.force_close_tab(index);
+                }
+            }
+        }
+        Reaction::Redraw
     }
 }
 
@@ -1494,7 +1666,8 @@ impl AppLogic for QuadpadApp {
         } = event
         {
             match self
-                .file_shortcut(&key, modifiers, backend)
+                .close_shortcut(&key, modifiers, backend)
+                .or_else(|| self.file_shortcut(&key, modifiers, backend))
                 .or_else(|| self.find_shortcut(&key, modifiers, backend))
             {
                 Some(reaction) => reaction,
@@ -1507,6 +1680,24 @@ impl AppLogic for QuadpadApp {
                     },
                     backend,
                 ),
+            }
+        } else if let UiEvent::TabBar(id, TabBarEvent::TabClosed { index }) = event {
+            // A click on a *modified* tab's close button needs the same
+            // save prompt Ctrl+W gets from `Self::close_shortcut` — ahead
+            // of `Scratchpad::close_tab`'s own silent refusal, for the
+            // same reason that shortcut intercepts ahead of
+            // `Scratchpad::global_shortcut`. A clean tab (or one that
+            // turns out not to exist) falls straight through to
+            // `Scratchpad`'s own unconditional `TabClosed` handling,
+            // unchanged from before this prompt existed.
+            if id == WidgetId::new(TAB_BAR_ID) && self.run.tab_is_modified(index) {
+                self.request_close_tab(index, backend)
+            } else {
+                AppLogic::handle(
+                    &mut self.run,
+                    UiEvent::TabBar(id, TabBarEvent::TabClosed { index }),
+                    backend,
+                )
             }
         } else if let UiEvent::OpenRequested { files, .. } = event {
             // `urls` is ignored — quadpad opens files, not links. A
