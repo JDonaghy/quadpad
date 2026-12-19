@@ -30,16 +30,16 @@ use serde::{Deserialize, Serialize};
 use crate::encoding::{Encoding, LineEnding, LineEndings};
 use crate::layout::PaneLayout;
 
-/// Bumped whenever [`PersistedIndex`]'s shape changes in a way an older
-/// [`Store::load`] can't read. A version mismatch is handled exactly
-/// like a corrupt index: [`Store::load`] falls back to recovering
-/// whatever buffer files it can find.
+/// Bumped whenever [`PersistedIndex`]'s shape changes in a way that adds
+/// new data for an older [`Store::load`] to read. [`Store::save`] and
+/// [`Store::save_with_layout`] always write this current version.
 ///
-/// Bumped to `2` for [`PersistedIndex::layout`]'s introduction: an
-/// index written before that field existed has no layout to recover
-/// anyway (no split could have happened without this type), so there
-/// is nothing lost by treating it like any other unreadable version —
-/// every buffer's text still recovers, same as always.
+/// [`Store::load`] accepts any version from `1` up to this one: every
+/// field added since version `1` — [`PersistedIndex::layout`] included —
+/// is `#[serde(default)]`, so an older index simply deserializes with
+/// those fields absent (`layout: None`) rather than failing to parse.
+/// Only a version *newer* than this build knows, or a genuinely corrupt
+/// file, falls back to [`Store::recover_from_buffers`].
 const FORMAT_VERSION: u32 = 2;
 
 const INDEX_FILE: &str = "index.json";
@@ -211,7 +211,9 @@ impl Store {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<PersistedIndex>(&bytes).ok())
         {
-            Some(index) if index.format_version == FORMAT_VERSION => self.load_from_index(index),
+            Some(index) if (1..=FORMAT_VERSION).contains(&index.format_version) => {
+                self.load_from_index(index)
+            }
             _ => self.recover_from_buffers(),
         }
     }
@@ -861,6 +863,58 @@ mod tests {
             loaded.layout, None,
             "plain save() never names a layout, so there is none to restore"
         );
+    }
+
+    #[test]
+    fn a_v1_index_with_no_layout_key_loads_as_not_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        fs::create_dir_all(dir.path().join(BUFFERS_DIR)).unwrap();
+        fs::write(dir.path().join(BUFFERS_DIR).join("0.txt"), b"first").unwrap();
+        fs::write(dir.path().join(BUFFERS_DIR).join("1.txt"), b"second").unwrap();
+
+        // Shaped exactly like an index written before `layout` existed:
+        // `format_version: 1` and no `layout` key at all.
+        let v1_index = serde_json::json!({
+            "format_version": 1,
+            "active": 1,
+            "next_id": 2,
+            "tabs": [
+                {
+                    "id": 0,
+                    "encoding": "utf8",
+                    "line_ending_default": "lf",
+                    "line_ending_observed": ["lf"],
+                    "cursor_line": 1,
+                    "cursor_col": 2,
+                    "scroll_top": 3,
+                    "scroll_left": 4,
+                },
+                {
+                    "id": 1,
+                    "encoding": "utf8",
+                    "line_ending_default": "lf",
+                    "line_ending_observed": ["lf"],
+                    "cursor_line": 0,
+                    "cursor_col": 0,
+                    "scroll_top": 0,
+                    "scroll_left": 0,
+                },
+            ],
+        });
+        fs::write(dir.path().join(INDEX_FILE), v1_index.to_string()).unwrap();
+
+        let loaded = store.load();
+        assert!(
+            !loaded.index_recovered,
+            "a v1 index deserializes cleanly into the v2 shape, so this isn't a recovery"
+        );
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.tabs[0].text, "first");
+        assert_eq!(loaded.tabs[0].cursor, (1, 2));
+        assert_eq!(loaded.tabs[1].text, "second");
+        assert_eq!(loaded.layout, None, "a v1 index never named a layout");
     }
 
     #[test]
