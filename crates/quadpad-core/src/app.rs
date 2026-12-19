@@ -98,8 +98,8 @@ impl Tab {
     /// the document seeded with its saved text (so, like
     /// [`Self::new`]'s empty document, it starts with no undo history —
     /// restoring that is explicitly out of scope), then its cursor and
-    /// scroll position put back, clamped to the restored text in case
-    /// it shrank somehow between saves.
+    /// scroll position put back, both clamped to the restored text in
+    /// case it shrank somehow between saves.
     fn from_restored(restored: persistence::RestoredTab) -> Self {
         let mut tab = Self {
             id: restored.id,
@@ -108,10 +108,11 @@ impl Tab {
             line_endings: restored.line_endings,
         };
         let (line, col) = tab.clamp_pos(restored.cursor);
+        let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
         let view_id = tab.editor.view_id();
         if let Some(view) = tab.editor.session_mut().view_mut(view_id) {
             view.set_selections(Selections::cursor(Pos::new(line, col)));
-            view.set_scroll(restored.scroll.0, restored.scroll.1);
+            view.set_scroll(scroll_top, scroll_left);
         }
         tab
     }
@@ -513,7 +514,7 @@ impl QuadpadApp {
         Self {
             run: Run::new(Scratchpad::new()),
             store: None,
-            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE),
+            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
         }
     }
 
@@ -536,7 +537,7 @@ impl QuadpadApp {
         Self {
             run: Run::new(scratchpad),
             store: Some(store),
-            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE),
+            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
         }
     }
 
@@ -565,12 +566,39 @@ impl AppLogic for QuadpadApp {
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
         let restore_focus = moves_focus_off_editor(&event);
+        // `WindowClose` dispatch must flush before the event even
+        // reaches `self.run` — see the comment on the `flush_now` call
+        // below for why the real runners never run `Drop`, which makes
+        // this the only place left that can still save synchronously
+        // before the window actually closes.
+        let is_window_close = matches!(event, UiEvent::WindowClose);
+        let before = self.store.as_ref().map(|_| self.run.snapshot());
         let reaction = AppLogic::handle(&mut self.run, event, backend);
         if restore_focus {
             backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
         }
-        if self.store.is_some() {
-            self.debounce.mark_dirty(Instant::now());
+        if let Some(before) = before {
+            // Only the document, cursor, scroll or tab set moving the
+            // debounce deadline — not every `UiEvent` (mouse motion,
+            // focus changes, resizes) — keeps a quiet window from
+            // pushing the save out indefinitely while still catching
+            // every real edit.
+            if self.run.snapshot() != before {
+                self.debounce.mark_dirty(Instant::now());
+            }
+        }
+        // Neither the real GTK nor macOS runner ever drops `QuadpadApp`
+        // (GTK keeps an `Rc` alive inside its idle-poll closure; macOS's
+        // `NSApp.run()` exits through `exit()`), so `Drop` alone would
+        // silently discard whatever the debounce window was still
+        // waiting out. Flushing synchronously here — on the window
+        // actually closing, and on any reaction that ends the run loop
+        // — is what makes "closing the window or quitting never
+        // discards" true outside the test drivers, which do drop the
+        // app by value. `Drop` stays as a backstop for anything that
+        // reaches it (tests, a future headless host).
+        if is_window_close || reaction == Reaction::Exit {
+            self.flush();
         }
         reaction
     }
@@ -708,5 +736,37 @@ mod tests {
         pad.update(ScratchpadMsg::CycleLineEnding);
         let after = pad.active_tab().line_endings.summary();
         assert_ne!(before, after, "cycling should change the summary");
+    }
+
+    #[test]
+    fn an_event_that_changes_nothing_does_not_mark_the_debounce_dirty() {
+        // Same-module access to `QuadpadApp::debounce` (private) lets
+        // this inspect the gate directly instead of needing a real
+        // elapsed `SAVE_DEBOUNCE` wait to observe the effect.
+        use quadraui::testing::ConformanceDriver;
+
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let mut tui =
+            quadraui::tui::testing::TuiDriver::new(QuadpadApp::with_persistence(dir.path()), 20, 5);
+        assert!(
+            !tui.app().debounce.is_dirty(),
+            "a freshly restored app has nothing unsaved yet"
+        );
+
+        tui.dispatch(UiEvent::MouseMoved {
+            position: quadraui::Point::new(1.0, 1.0),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        assert!(
+            !tui.app().debounce.is_dirty(),
+            "mouse motion alone changes no document/cursor/scroll/tab state, \
+             so it must not push the save deadline out"
+        );
+
+        tui.type_text("x");
+        assert!(
+            tui.app().debounce.is_dirty(),
+            "an actual edit must still mark the debounce dirty"
+        );
     }
 }
