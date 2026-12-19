@@ -329,6 +329,112 @@ fn a_file_deleted_between_launches_shows_as_a_missing_tab_with_its_text_intact()
     );
 }
 
+/// Changing a file on disk, then focusing the window, reloads an
+/// unmodified buffer's text in place (issue #10's first acceptance
+/// criterion) — no restart needed, unlike
+/// `a_file_deleted_between_launches_shows_as_a_missing_tab_with_its_text_intact`
+/// above.
+#[test]
+fn window_focus_reloads_an_unmodified_tab_whose_file_changed_on_disk() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue10_reload_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, "original content").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    assert!(
+        tui.screen_has("original content"),
+        "sanity: the file should have opened:\n{}",
+        tui.screen()
+    );
+
+    std::fs::write(&path, "changed on disk").expect("rewrite fixture");
+    tui.dispatch(UiEvent::WindowFocused(true));
+
+    assert!(
+        tui.screen_has("changed on disk"),
+        "regaining focus should reload the unmodified tab's text:\n{}",
+        tui.screen()
+    );
+    assert!(
+        !tui.screen_has("original content"),
+        "the stale text should no longer be shown:\n{}",
+        tui.screen()
+    );
+}
+
+/// The same on-disk change, but on a tab with unsaved edits, leaves the
+/// buffer alone and shows a warning instead of reloading or saving over
+/// it — issue #10's second acceptance criterion.
+#[test]
+fn window_focus_warns_but_does_not_overwrite_a_modified_tab_whose_file_changed_on_disk() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue10_conflict_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, "original content").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    tui.ctrl_char('a'); // select all
+    tui.type_text("edited but unsaved");
+    assert!(
+        tui.screen_has("edited but unsaved"),
+        "sanity: the tab should have an unsaved edit:\n{}",
+        tui.screen()
+    );
+
+    std::fs::write(&path, "changed on disk").expect("rewrite fixture");
+    tui.dispatch(UiEvent::WindowFocused(true));
+
+    assert!(
+        tui.screen_has("edited but unsaved"),
+        "an unsaved edit must survive an external change untouched:\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read fixture"),
+        "changed on disk",
+        "the real file on disk must stay untouched too"
+    );
+    assert!(
+        tui.screen_has("changed on disk since you opened it"),
+        "a visible warning should show for the conflicting tab:\n{}",
+        tui.screen()
+    );
+}
+
+/// A file deleted while its tab is open and focused shows the missing
+/// marker as soon as the window regains focus, with no restart needed —
+/// issue #10's third acceptance criterion.
+#[test]
+fn window_focus_marks_a_tab_missing_once_its_file_is_deleted() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue10_delete_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, "will disappear").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+
+    std::fs::remove_file(&path).expect("remove fixture");
+    tui.dispatch(UiEvent::WindowFocused(true));
+
+    assert!(
+        tui.screen_has("will disappear"),
+        "the tab's own text must stay intact even though the file is gone:\n{}",
+        tui.screen()
+    );
+    assert!(
+        tui.screen_has("missing"),
+        "a missing marker should show on the tab once focus returns:\n{}",
+        tui.screen()
+    );
+}
+
 /// Ctrl+Shift+S saves a brand new scratchpad under a chosen name and
 /// renames its tab to match.
 #[test]
