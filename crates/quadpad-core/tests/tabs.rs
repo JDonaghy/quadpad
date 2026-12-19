@@ -132,31 +132,31 @@ fn clicking_the_first_tab_shows_its_original_text() {
     );
 }
 
-/// Ctrl+W closes an unmodified tab, and refuses when the active tab has
-/// unsaved edits — no text is discarded silently until a save prompt
-/// exists.
-fn ctrl_w_closes_clean_but_not_dirty<D: ConformanceDriver>(d: &mut D) -> (usize, usize) {
+/// Ctrl+W closes an unmodified tab outright, with no prompt — a modified
+/// tab's Ctrl+W instead shows a save prompt (`tests/close_prompt.rs`,
+/// `TuiDriver`-only: a native message dialog has no scripted surface on
+/// `GtkDriver` — see that test module's own doc).
+fn ctrl_w_closes_a_clean_tab<D: ConformanceDriver>(d: &mut D) -> usize {
     d.ctrl_char('n');
     d.ctrl_char('w');
-    let after_clean_close = d.inventory().count("Untitled");
-    d.ctrl_char('n');
-    d.type_text("x");
-    d.ctrl_char('w');
-    let after_dirty_close_attempt = d.inventory().count("Untitled");
-    (after_clean_close, after_dirty_close_attempt)
+    d.inventory().count("Untitled")
 }
 
 #[test]
-fn ctrl_w_closes_an_unmodified_tab_but_not_a_modified_one() {
+fn ctrl_w_closes_an_unmodified_tab_on_both_drivers() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
-    let (clean, dirty) = ctrl_w_closes_clean_but_not_dirty(&mut tui);
-    assert_eq!(clean, 1, "TUI: an unmodified tab should close");
-    assert_eq!(dirty, 2, "TUI: a modified tab should stay open");
+    assert_eq!(
+        ctrl_w_closes_a_clean_tab(&mut tui),
+        1,
+        "TUI: an unmodified tab should close"
+    );
 
     let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
-    let (clean, dirty) = ctrl_w_closes_clean_but_not_dirty(&mut gtk);
-    assert_eq!(clean, 1, "GTK: an unmodified tab should close");
-    assert_eq!(dirty, 2, "GTK: a modified tab should stay open");
+    assert_eq!(
+        ctrl_w_closes_a_clean_tab(&mut gtk),
+        1,
+        "GTK: an unmodified tab should close"
+    );
 }
 
 /// The modified marker (`●`) appears after an edit and disappears once
