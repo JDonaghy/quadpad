@@ -15,8 +15,21 @@ description = "Backend-neutral core of quadpad, a Notepad-style editor built on 
 # anywhere, including macOS and Windows, with no native UI libraries.
 quadraui = { workspace = true }
 quadraui-editor = { workspace = true }
+# `quadraui_text::{Pos, Selections}` to restore a tab's cursor from
+# `persistence::RestoredTab` — not re-exported through `quadraui-editor`.
+# Pinned to the same revision as every other quadraui crate above.
+quadraui-text = { workspace = true }
+# The on-disk index format (`persistence::PersistedIndex`). Already part
+# of the dependency graph through `quadraui` itself, so this adds no new
+# crate to the build.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 # Black-box tests drive the app through both headless conformance
 # drivers, which only exist behind these two feature flags.
 quadraui = { workspace = true, features = ["tui", "gtk"] }
+# Persistence tests always point `QuadpadApp::with_persistence` at a
+# fresh temporary directory — see CLAUDE.md's "no test writes outside a
+# temp data directory" rule.
+tempfile = "3"
