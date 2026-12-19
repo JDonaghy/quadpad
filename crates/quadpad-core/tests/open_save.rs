@@ -1,0 +1,282 @@
+//! Black-box Open/Save test: drives [`QuadpadApp`] through
+//! [`TuiDriver`] only.
+//!
+//! `GtkDriver` has no scripted dialog surface to drive here — Ctrl+O/
+//! Ctrl+S/Ctrl+Shift+S show a real `gtk4::FileDialog` there, which can
+//! only be answered by a human or a real window manager, not a headless
+//! test. TUI instead drives its own in-canvas file picker through a
+//! nested draw-and-read loop that a test *can* script —
+//! [`TuiDriver::queue_dialog_events`] — so every scenario below is
+//! `TuiDriver`-only, per CLAUDE.md's exemption for behaviour that
+//! genuinely cannot run on GTK yet.
+//!
+//! `quadpad_core` never sets `FileDialogOptions::initial_dir`, so the
+//! in-canvas picker falls back to the process's own current directory
+//! (see `quadraui`'s `FilePicker::from_dialog_options` doc). Every
+//! fixture file here therefore lives under a [`tempfile::TempDir`]
+//! created *inside* that directory (`tempdir_in`, still auto-removed on
+//! drop — never a fixed path) rather than the system temp location a
+//! plain `tempfile::tempdir()` would resolve to, so the picker's walk
+//! actually finds it.
+
+use std::path::Path;
+
+use quadpad_core::QuadpadApp;
+use quadraui::testing::{ConformanceDriver, DriverInput};
+use quadraui::tui::testing::TuiDriver;
+use quadraui::{Key, Modifiers, NamedKey, UiEvent};
+
+const COLS: u16 = 120;
+const ROWS: u16 = 20;
+
+/// A fresh, uniquely named temp directory inside the process's current
+/// directory — see this module's doc for why it has to be there rather
+/// than the system temp location.
+///
+/// Named with a non-dot prefix deliberately: [`tempfile::Builder`]'s own
+/// default prefix is `.tmp`, and `quadraui`'s file-picker walk skips
+/// every dot-prefixed (hidden) entry by default — a plain
+/// `tempdir_in(&cwd)` would be invisible to the very picker these tests
+/// drive.
+fn cwd_tempdir() -> tempfile::TempDir {
+    let cwd = std::env::current_dir().expect("current dir");
+    tempfile::Builder::new()
+        .prefix("quadpad_test_")
+        .tempdir_in(&cwd)
+        .expect("temp dir under cwd")
+}
+
+/// `path`, written as the forward-slash relative path from the
+/// process's current directory — what a Save dialog's typed query must
+/// equal for [`quadraui`]'s `FileKind::confirm` to resolve `root.join
+/// (query)` back to exactly this path, since `root` there is the
+/// process's current directory (see this module's doc).
+fn rel_to_cwd(path: &Path) -> String {
+    let cwd = std::env::current_dir().expect("current dir");
+    path.strip_prefix(&cwd)
+        .expect("fixture path must be under cwd")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The scripted dialog events for typing `text` into the in-canvas file
+/// picker's query field, then confirming it — narrows the fuzzy filter
+/// (Open) or sets the destination (Save) down to exactly one candidate,
+/// the same shape `quadraui`'s own file-picker tests use.
+fn dialog_type_and_enter(text: &str) -> Vec<UiEvent> {
+    let mut events: Vec<UiEvent> = text
+        .chars()
+        .map(|c| UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })
+        .collect();
+    events.push(UiEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    });
+    events
+}
+
+/// Ctrl+Shift+S — no modifier-carrying helper for this on
+/// [`ConformanceDriver`] (mirrors `tests/tabs.rs`'s own `ctrl_tab`
+/// helper for the same reason), so this goes through
+/// [`DriverInput::dispatch`] directly.
+fn ctrl_shift_char<D: DriverInput>(d: &mut D, c: char) {
+    d.dispatch(UiEvent::KeyPressed {
+        key: Key::Char(c),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+}
+
+/// Opening a file shows its text and the file's own name in the tab —
+/// not the usual "Untitled".
+#[test]
+fn ctrl_o_opens_a_file_showing_its_text_and_name() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue8_open_target.txt";
+    std::fs::write(dir.path().join(filename), "hello from disk").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+
+    assert!(
+        tui.screen_has("hello from disk"),
+        "the opened file's text should show:\n{}",
+        tui.screen()
+    );
+    assert!(
+        tui.screen_has(filename),
+        "the tab should show the file's name:\n{}",
+        tui.screen()
+    );
+}
+
+/// Editing a file-backed tab, saving it with Ctrl+S, then opening the
+/// same path again (as a fresh tab) shows the edit — both on disk and
+/// back in the app.
+#[test]
+fn editing_saving_and_reopening_shows_the_edit() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue8_edit_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, "original").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    assert!(tui.screen_has("original"));
+
+    tui.ctrl_char('a'); // select all
+    tui.type_text("replaced content");
+    tui.ctrl_char('s');
+
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read saved file"),
+        "replaced content",
+        "Ctrl+S should write the edit back to the same file"
+    );
+
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    assert!(
+        tui.screen_has("replaced content"),
+        "reopening the file should show the saved edit:\n{}",
+        tui.screen()
+    );
+}
+
+/// Saving a CRLF file keeps every line CRLF, including a newly typed
+/// line — the save path round-trips through `crate::encoding`'s own
+/// `encode`, which puts each tracked ending back.
+#[test]
+fn saving_a_crlf_file_keeps_crlf() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue8_crlf_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, b"line one\r\nline two\r\n").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+
+    tui.ctrl_char('a');
+    tui.type_text("new one");
+    ConformanceDriver::press_named(&mut tui, NamedKey::Enter);
+    tui.type_text("new two");
+    tui.ctrl_char('s');
+
+    let bytes = std::fs::read(&path).expect("read saved file");
+    let text = String::from_utf8(bytes).expect("utf8");
+    assert!(
+        text.contains("new one") && text.contains("new two"),
+        "the edit should be on disk:\n{text:?}"
+    );
+    let without_crlf = text.replace("\r\n", "");
+    assert!(
+        !without_crlf.contains('\n'),
+        "every line break, including the newly typed one, should be CRLF, not bare LF:\n{text:?}"
+    );
+}
+
+/// Dropping the app (closing the window, per CLAUDE.md, never discards)
+/// with a modified file-backed tab flushes the edit to this app's own
+/// persisted buffer copy; restoring over the same data directory shows
+/// that edit back — the real file on disk, never touched by a save,
+/// stays exactly as it was.
+#[test]
+fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
+    let data_dir = tempfile::tempdir().expect("persistence data dir");
+    let file_dir = cwd_tempdir();
+    let filename = "quadpad_issue8_restart_target.txt";
+    let path = file_dir.path().join(filename);
+    std::fs::write(&path, "original content").expect("write fixture");
+
+    {
+        let mut tui = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+        tui.queue_dialog_events(dialog_type_and_enter(filename));
+        tui.ctrl_char('o');
+        tui.ctrl_char('a');
+        tui.type_text("edited but never saved");
+    } // dropped here, with no Ctrl+S — the drop flush alone must capture this.
+
+    let restored = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+    assert!(
+        restored.screen_has("edited but never saved"),
+        "the unsaved edit should survive the restart:\n{}",
+        restored.screen()
+    );
+    assert!(
+        restored.screen_has(filename),
+        "the restored tab should still show the file's name:\n{}",
+        restored.screen()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read original file"),
+        "original content",
+        "never pressing Ctrl+S must leave the real file on disk untouched"
+    );
+}
+
+/// A file-backed tab whose file was deleted between launches restores
+/// as an editable tab marked missing, with its own text intact.
+#[test]
+fn a_file_deleted_between_launches_shows_as_a_missing_tab_with_its_text_intact() {
+    let data_dir = tempfile::tempdir().expect("persistence data dir");
+    let file_dir = cwd_tempdir();
+    let filename = "quadpad_issue8_missing_target.txt";
+    let path = file_dir.path().join(filename);
+    std::fs::write(&path, "will disappear").expect("write fixture");
+
+    {
+        let mut tui = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+        tui.queue_dialog_events(dialog_type_and_enter(filename));
+        tui.ctrl_char('o');
+    }
+
+    std::fs::remove_file(&path).expect("remove fixture");
+
+    let restored = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+    assert!(
+        restored.screen_has("will disappear"),
+        "the tab's own text must stay intact even though the file is gone:\n{}",
+        restored.screen()
+    );
+    assert!(
+        restored.screen_has("missing"),
+        "a missing marker should show on the tab:\n{}",
+        restored.screen()
+    );
+}
+
+/// Ctrl+Shift+S saves a brand new scratchpad under a chosen name and
+/// renames its tab to match.
+#[test]
+fn ctrl_shift_s_saves_a_new_scratchpad_under_a_chosen_name() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue8_saveas_target.txt";
+    let rel = rel_to_cwd(&dir.path().join(filename));
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.type_text("content for save as");
+    tui.queue_dialog_events(dialog_type_and_enter(&rel));
+    ctrl_shift_char(&mut tui, 's');
+
+    assert!(
+        tui.screen_has(filename),
+        "the tab should be renamed to the chosen file:\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(filename)).expect("read saved file"),
+        "content for save as"
+    );
+}

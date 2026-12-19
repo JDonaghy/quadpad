@@ -9,14 +9,14 @@ use quadraui::app::{
     Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, text, widget,
 };
 use quadraui::{
-    AppLogic, Backend, Color, FR_PANEL_WIDTH, FindReplaceEvent, FindReplaceField, FindReplacePanel,
-    FindReplaceToggle, FrameTree, Key, Modifiers, NamedKey, Reaction, Rect, ScreenLayout,
-    StatusBarEvent, StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent,
-    WidgetId, Workspace,
+    AppLogic, Backend, Color, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent,
+    FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree, Key, Modifiers, NamedKey,
+    Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabBar, TabBarEvent,
+    TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
 };
 use quadraui_text::{Pos, Selection, Selections};
 
-use crate::encoding::{Encoding, LineEndings};
+use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
 use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
 
@@ -83,12 +83,25 @@ struct Tab {
     /// [`Scratchpad::next_id`], never reused within one run.
     id: u64,
     editor: EditorWidget,
-    /// UTF-8 for every tab today — there is no open-file flow yet to hand
-    /// this a decoded [`crate::encoding::DecodedText::encoding`].
+    /// The encoding this tab's text was decoded as (or `Utf8`, for a
+    /// plain scratchpad) — [`Self::encode_bytes`] writes it back the same
+    /// way on save.
     encoding: Encoding,
     /// This tab's line-ending state. Kept in sync with the document's
     /// line count after every edit — see [`Scratchpad::update`].
     line_endings: LineEndings,
+    /// The file this tab is backed by, if it was opened from (or saved
+    /// to) one — `None` for a plain scratchpad. Drives the tab strip's
+    /// label (see [`Self::display_name`]) and, via
+    /// [`Scratchpad::snapshot`], what [`persistence::Store`] saves it
+    /// under.
+    path: Option<PathBuf>,
+    /// `path` is `Some` but the file is gone from disk — set once, from
+    /// [`Self::from_restored`] (see [`persistence::RestoredTab::missing`]'s
+    /// doc for when), and cleared the next time this tab saves
+    /// successfully (see [`Self::mark_saved`]), which writes the file
+    /// back into existence at that same path.
+    missing: bool,
 }
 
 impl Tab {
@@ -98,6 +111,23 @@ impl Tab {
             editor: EditorWidget::vscode(EDITOR_ID, ""),
             encoding: Encoding::Utf8,
             line_endings: LineEndings::new_for_platform(),
+            path: None,
+            missing: false,
+        }
+    }
+
+    /// A new tab opened from a real file: `decoded`'s text, encoding and
+    /// line endings seeded straight in, with no undo history — like
+    /// [`Self::new`]'s empty document, so the tab starts out clean (see
+    /// [`Self::is_modified`]) until the user actually edits it.
+    fn from_opened(id: u64, path: PathBuf, decoded: DecodedText) -> Self {
+        Self {
+            id,
+            editor: EditorWidget::vscode(EDITOR_ID, &decoded.text),
+            encoding: decoded.encoding,
+            line_endings: decoded.endings,
+            path: Some(path),
+            missing: false,
         }
     }
 
@@ -113,6 +143,8 @@ impl Tab {
             editor: EditorWidget::vscode(EDITOR_ID, &restored.text),
             encoding: restored.encoding,
             line_endings: restored.line_endings,
+            path: restored.path,
+            missing: restored.missing,
         };
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
@@ -209,6 +241,56 @@ impl Tab {
         let line_count = self.document().map(|doc| doc.line_count()).unwrap_or(1);
         self.line_endings.sync_line_breaks(line_count);
     }
+
+    /// The tab strip's label: [`UNTITLED`] for a plain scratchpad, else
+    /// [`Self::path`]'s file name — with a `(missing)` marker appended
+    /// while [`Self::missing`] is set, so a tab whose file disappeared
+    /// between launches still reads as exactly that rather than a dead
+    /// end the user has to discover by trying to save.
+    fn display_name(&self) -> String {
+        let Some(path) = &self.path else {
+            return UNTITLED.to_string();
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        if self.missing {
+            format!("{name} (missing)")
+        } else {
+            name
+        }
+    }
+
+    /// This tab's current text, encoded back into the bytes
+    /// [`persistence::save_file`] writes — [`Self::encoding`] and
+    /// [`Self::line_endings`] put back exactly what [`crate::encoding::decode`]
+    /// stripped off on open, so a round trip through Ctrl+O then Ctrl+S
+    /// changes nothing it didn't itself edit.
+    fn encode_bytes(&self) -> Vec<u8> {
+        crate::encoding::encode(&DecodedText {
+            encoding: self.encoding,
+            text: self.editor.text(),
+            endings: self.line_endings.clone(),
+        })
+    }
+
+    /// Ctrl+S/Ctrl+Shift+S, once the bytes are actually on disk at
+    /// `path`: records it as this tab's file (so the next Ctrl+S has
+    /// somewhere to go with no dialog), clears the modified marker by
+    /// clearing undo history — the same "no history" starting point
+    /// [`Self::new`]/[`Self::from_opened`] give a tab that was never
+    /// edited, which is indistinguishable from "every edit so far is
+    /// now safely on disk" for [`Self::is_modified`]'s purposes — and
+    /// clears [`Self::missing`], since a save just wrote the file back
+    /// into existence at that same path.
+    fn mark_saved(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.missing = false;
+        if let Some(doc) = self.document_mut() {
+            doc.clear_undo_history();
+        }
+    }
 }
 
 /// One message the view's handlers report.
@@ -292,6 +374,7 @@ impl Scratchpad {
                 line_endings: tab.line_endings.clone(),
                 cursor: tab.cursor(),
                 scroll: tab.scroll(),
+                path: tab.path.clone(),
             })
             .collect();
         (tabs, self.active, self.next_id)
@@ -312,6 +395,18 @@ impl Scratchpad {
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.insert(self.active + 1, Tab::new(id));
+        self.active += 1;
+    }
+
+    /// Ctrl+O, once a file was actually picked and decoded: opens it in
+    /// a new tab right after the active one and makes it active — same
+    /// placement as [`Self::open_tab`], just seeded with the file's
+    /// content instead of starting empty.
+    fn open_file_tab(&mut self, path: PathBuf, decoded: DecodedText) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs
+            .insert(self.active + 1, Tab::from_opened(id, path, decoded));
         self.active += 1;
     }
 
@@ -376,7 +471,7 @@ impl Scratchpad {
                 .iter()
                 .enumerate()
                 .map(|(i, tab)| TabItem {
-                    label: UNTITLED.to_string(),
+                    label: tab.display_name(),
                     is_active: i == self.active,
                     is_dirty: tab.is_modified(),
                     is_preview: false,
@@ -909,6 +1004,102 @@ impl QuadpadApp {
             _ => None,
         }
     }
+
+    /// Ctrl+O opens a file; Ctrl+S saves the active tab (Save As, if it
+    /// has no file yet); Ctrl+Shift+S always asks for a destination.
+    /// `None` for every other key, so the caller falls back to its
+    /// normal dispatch — matching [`Self::find_shortcut`]'s own shape,
+    /// since both intercept ahead of [`Scratchpad`]'s own key handling
+    /// for the same reason: neither the tab strip's
+    /// [`Scratchpad::global_shortcut`] nor a focused [`EditorWidget`]
+    /// has a [`Backend`] to show a dialog through.
+    fn file_shortcut(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        backend: &mut dyn Backend,
+    ) -> Option<Reaction> {
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        if !ctrl {
+            return None;
+        }
+        match key {
+            Key::Char(c) if c.eq_ignore_ascii_case(&'o') => Some(self.open_file(backend)),
+            Key::Char(c) if modifiers.shift && c.eq_ignore_ascii_case(&'s') => {
+                Some(self.save_active_as(backend))
+            }
+            Key::Char(c) if c.eq_ignore_ascii_case(&'s') => Some(self.save_active(backend)),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+O: shows a file-open dialog and, if a path was chosen, reads
+    /// and decodes it (through [`persistence::read_file`]/
+    /// [`crate::encoding::decode`]) and opens it in a new tab. A
+    /// cancelled dialog, an unreadable file, or one [`crate::encoding::decode`]
+    /// refuses (binary content, bad encoding) all leave the tab strip
+    /// untouched — there is no error dialog yet to report why.
+    fn open_file(&mut self, backend: &mut dyn Backend) -> Reaction {
+        let Some(path) = backend
+            .services()
+            .show_file_open_dialog(FileDialogOptions::default())
+        else {
+            return Reaction::Redraw;
+        };
+        if let Ok(bytes) = persistence::read_file(&path)
+            && let Ok(decoded) = crate::encoding::decode(&bytes)
+        {
+            self.run.open_file_tab(path, decoded);
+        }
+        Reaction::Redraw
+    }
+
+    /// Ctrl+S: writes the active tab straight to its own file if it has
+    /// one, else falls back to [`Self::save_active_as`] — there is
+    /// nowhere else a brand new scratchpad could save to.
+    fn save_active(&mut self, backend: &mut dyn Backend) -> Reaction {
+        match self.run.active_tab().path.clone() {
+            Some(path) => {
+                self.write_active_to(path);
+                Reaction::Redraw
+            }
+            None => self.save_active_as(backend),
+        }
+    }
+
+    /// Ctrl+Shift+S: always shows a save dialog, seeded with the active
+    /// tab's current file name if it has one, and writes to wherever the
+    /// user picks — even a tab that already has a file. A cancelled
+    /// dialog leaves the tab untouched.
+    fn save_active_as(&mut self, backend: &mut dyn Backend) -> Reaction {
+        let initial_filename = self
+            .run
+            .active_tab()
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let opts = FileDialogOptions {
+            initial_filename,
+            ..Default::default()
+        };
+        if let Some(path) = backend.services().show_file_save_dialog(opts) {
+            self.write_active_to(path);
+        }
+        Reaction::Redraw
+    }
+
+    /// [`Self::save_active`]/[`Self::save_active_as`]'s shared write: a
+    /// failed write (parent directory gone, permissions) leaves the tab's
+    /// own state untouched rather than claiming a save that didn't
+    /// happen — same best-effort shape [`persistence::Store::save`]
+    /// already takes for the debounced buffer writes.
+    fn write_active_to(&mut self, path: PathBuf) {
+        let bytes = self.run.active_tab().encode_bytes();
+        if persistence::save_file(&path, &bytes).is_ok() {
+            self.run.active_tab_mut().mark_saved(path);
+        }
+    }
 }
 
 impl AppLogic for QuadpadApp {
@@ -973,7 +1164,10 @@ impl AppLogic for QuadpadApp {
             repeat,
         } = event
         {
-            match self.find_shortcut(&key, modifiers, backend) {
+            match self
+                .file_shortcut(&key, modifiers, backend)
+                .or_else(|| self.find_shortcut(&key, modifiers, backend))
+            {
                 Some(reaction) => reaction,
                 None => AppLogic::handle(
                     &mut self.run,
@@ -1056,6 +1250,57 @@ impl Drop for QuadpadApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    fn opened(id: u64, path: &str, text: &str) -> Tab {
+        Tab::from_opened(
+            id,
+            PathBuf::from(path),
+            crate::encoding::decode(text.as_bytes()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_freshly_opened_file_shows_its_name_and_text_and_is_unmodified() {
+        let tab = opened(0, "/tmp/notes.txt", "hello from disk");
+        assert_eq!(tab.display_name(), "notes.txt");
+        assert_eq!(tab.editor.text(), "hello from disk");
+        assert!(!tab.is_modified(), "opening a file is not itself an edit");
+    }
+
+    #[test]
+    fn a_missing_tabs_display_name_says_so() {
+        let mut tab = opened(0, "/tmp/gone.txt", "text");
+        tab.missing = true;
+        assert_eq!(tab.display_name(), "gone.txt (missing)");
+    }
+
+    #[test]
+    fn mark_saved_clears_modified_and_missing_and_adopts_the_new_path() {
+        let mut tab = Tab::new(0);
+        tab.editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        tab.missing = true;
+        assert!(tab.is_modified());
+
+        tab.mark_saved(PathBuf::from("/tmp/saved.txt"));
+        assert!(!tab.is_modified(), "a save clears the modified marker");
+        assert!(!tab.missing, "a save writes the file back into existence");
+        assert_eq!(tab.path.as_deref(), Some(Path::new("/tmp/saved.txt")));
+    }
+
+    #[test]
+    fn open_file_tab_inserts_right_after_the_active_tab_and_activates_it() {
+        let mut pad = Scratchpad::new();
+        pad.open_file_tab(
+            PathBuf::from("/tmp/opened.txt"),
+            crate::encoding::decode(b"content").unwrap(),
+        );
+        assert_eq!(pad.tabs.len(), 2);
+        assert_eq!(pad.active, 1);
+        assert_eq!(pad.active_tab().editor.text(), "content");
+        assert_eq!(pad.active_tab().display_name(), "opened.txt");
+    }
 
     #[test]
     fn new_app_has_no_panics_building_its_view() {
