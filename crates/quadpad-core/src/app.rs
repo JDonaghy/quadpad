@@ -615,7 +615,10 @@ pub struct QuadpadApp {
     /// The box [`Self::render`] last painted the find/replace overlay
     /// in — [`Self::frame_tree`] reads it back since, unlike
     /// [`Run::frame_tree`], it has no backend to recompute the overlay's
-    /// anchored rect from scratch.
+    /// anchored rect from scratch. Between opening the overlay and its
+    /// first paint this still holds the previous (or default) rect, so
+    /// hit-testing the overlay relies on a render having happened since
+    /// it opened, which every runner does before delivering more input.
     find_rect: Cell<Rect>,
 }
 
