@@ -59,6 +59,9 @@ pub(crate) struct PendingTab {
     pub line_endings: LineEndings,
     pub cursor: (usize, usize),
     pub scroll: (usize, usize),
+    /// The file this tab is backed by, if it was opened (or saved to)
+    /// one — `None` for a plain scratchpad.
+    pub path: Option<PathBuf>,
 }
 
 /// One tab [`Store::load`] restored.
@@ -69,6 +72,12 @@ pub(crate) struct RestoredTab {
     pub line_endings: LineEndings,
     pub cursor: (usize, usize),
     pub scroll: (usize, usize),
+    pub path: Option<PathBuf>,
+    /// `path` is `Some` but no longer exists on disk, checked once at
+    /// load time — the file disappeared or moved between launches. The
+    /// tab's own text (this module's own saved buffer copy, never the
+    /// live file) stays intact either way.
+    pub missing: bool,
 }
 
 /// What [`Store::load`] found on disk.
@@ -160,7 +169,9 @@ impl Store {
         let mut tabs = Vec::with_capacity(index.tabs.len());
         for tab in index.tabs {
             if let Ok(text) = fs::read_to_string(self.buffer_path(tab.id)) {
-                tabs.push(tab.into_restored(text));
+                let mut restored = tab.into_restored(text);
+                restored.missing = restored.path.as_ref().is_some_and(|p| !p.exists());
+                tabs.push(restored);
             }
             // A tab whose buffer file went missing (but the index still
             // names it) is dropped rather than restored with empty
@@ -201,6 +212,11 @@ impl Store {
                         line_endings: LineEndings::new_for_platform(),
                         cursor: (0, 0),
                         scroll: (0, 0),
+                        // No index to read a path back from — same
+                        // "layout is lost" fallback every other restored
+                        // field already takes on this path.
+                        path: None,
+                        missing: false,
                     })
             })
             .collect();
@@ -260,6 +276,23 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Writes `bytes` to a real file `path` atomically — the same
+/// temp-file-then-rename guarantee [`write_atomic`] gives every buffer/
+/// index write. [`crate::app::QuadpadApp`]'s Ctrl+S/Ctrl+Shift+S call
+/// this, so saving a file goes through this module rather than
+/// re-implementing the atomic write at the call site.
+pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, bytes)
+}
+
+/// Reads `path`'s raw bytes for [`crate::app::QuadpadApp`]'s Ctrl+O to
+/// decode via [`crate::encoding::decode`] — reading, like [`save_file`]'s
+/// writing, goes through this module rather than the call site reaching
+/// for `std::fs` directly.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path)
 }
 
 /// Deletes every file directly under `dir` whose name isn't `<id>.txt`
@@ -381,6 +414,10 @@ struct PersistedTab {
     cursor_col: usize,
     scroll_top: usize,
     scroll_left: usize,
+    /// `None` for a plain scratchpad — present once a tab has been
+    /// opened from, or saved to, a real file.
+    #[serde(default)]
+    path: Option<PathBuf>,
 }
 
 impl PersistedTab {
@@ -399,9 +436,14 @@ impl PersistedTab {
             cursor_col: tab.cursor.1,
             scroll_top: tab.scroll.0,
             scroll_left: tab.scroll.1,
+            path: tab.path.clone(),
         }
     }
 
+    /// `missing` is left `false` here — [`Store::load_from_index`] fills
+    /// it in with a real filesystem check once it has `self.path`
+    /// available, which this method, taking only `self`, doesn't need to
+    /// duplicate.
     fn into_restored(self, text: String) -> RestoredTab {
         let default = ending_from_tag(&self.line_ending_default);
         let observed = self
@@ -416,6 +458,8 @@ impl PersistedTab {
             line_endings: LineEndings::from_parts(default, observed),
             cursor: (self.cursor_line, self.cursor_col),
             scroll: (self.scroll_top, self.scroll_left),
+            path: self.path,
+            missing: false,
         }
     }
 }
@@ -466,6 +510,7 @@ mod tests {
             line_endings: LineEndings::new_for_platform(),
             cursor: (1, 2),
             scroll: (3, 4),
+            path: None,
         }
     }
 
@@ -577,6 +622,55 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["1.txt"]);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_a_tabs_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, b"on disk").unwrap();
+        let mut tab = pending(0, "in buffer");
+        tab.path = Some(file.clone());
+        store.save(&[tab], 0, 1);
+
+        let loaded = store.load();
+        assert_eq!(loaded.tabs[0].path.as_deref(), Some(file.as_path()));
+        assert!(
+            !loaded.tabs[0].missing,
+            "the file still exists, so it isn't missing"
+        );
+    }
+
+    #[test]
+    fn a_tabs_file_that_vanished_is_restored_as_missing_with_its_text_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let file = dir.path().join("gone.txt");
+        fs::write(&file, b"original").unwrap();
+        let mut tab = pending(0, "edited but never saved to disk");
+        tab.path = Some(file.clone());
+        store.save(&[tab], 0, 1);
+
+        fs::remove_file(&file).unwrap();
+
+        let loaded = store.load();
+        assert!(
+            loaded.tabs[0].missing,
+            "the file is gone, so this is missing"
+        );
+        assert_eq!(loaded.tabs[0].text, "edited but never saved to disk");
+    }
+
+    #[test]
+    fn a_tab_with_no_path_round_trips_as_a_plain_scratchpad() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "no file")], 0, 1);
+
+        let loaded = store.load();
+        assert_eq!(loaded.tabs[0].path, None);
+        assert!(!loaded.tabs[0].missing);
     }
 
     #[test]
