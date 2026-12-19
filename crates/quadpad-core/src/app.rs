@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use quadraui::app::{
-    Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, text, widget,
+    Command, EditorInput, EditorWidget, Node, Run, View, column, row, status_bar, text, widget,
 };
 use quadraui::{
-    AppLogic, Backend, Color, DialogSeverity, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent,
-    FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree, Key, MessageDialogButton,
+    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DialogSeverity,
+    FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel,
+    FindReplaceToggle, FrameTree, Key, KeyBinding, Markdown, MessageDialogButton,
     MessageDialogOptions, Modifiers, NamedKey, Reaction, Rect, ScreenLayout, StatusBarEvent,
-    StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId,
-    Workspace,
+    StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, TextDisplayEvent,
+    UiEvent, WidgetId, Workspace,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
@@ -102,6 +103,17 @@ const STATUS_BAR_ID: &str = "quadpad:status-bar";
 
 /// Addresses the Ctrl+F/Ctrl+H find/replace overlay.
 const FIND_REPLACE_ID: &str = "quadpad:find-replace";
+
+/// Addresses the Ctrl+Shift+V markdown preview pane shown beside the
+/// editor — one [`quadraui::Markdown`] widget, rebuilt every frame from
+/// the active tab's own text, so it never needs a manual refresh.
+const PREVIEW_ID: &str = "quadpad:preview";
+
+/// Id of the Ctrl+Shift+V accelerator [`QuadpadApp::setup`] registers —
+/// see that registration's doc for why this toggle has to go through
+/// [`quadraui::Backend::register_accelerator`] rather than a bespoke
+/// `KeyPressed`-matching method like every other shortcut in this file.
+const PREVIEW_ACCELERATOR_ID: &str = "quadpad.togglePreview";
 
 /// Addresses the status bar's line-ending segment: clicking it cycles
 /// the active tab's line ending (CRLF → LF → CR → CRLF).
@@ -223,6 +235,16 @@ struct Tab {
     /// [`Self::document`] to show that. Cleared by the next successful
     /// [`Self::mark_saved`].
     restored_dirty: bool,
+    /// Whether Ctrl+Shift+V's markdown preview pane is open for this tab
+    /// (#16) — per tab, like [`Self::line_endings`], so switching tabs
+    /// doesn't carry one tab's preview state onto another's. Not
+    /// persisted: a restored tab always starts with the preview closed.
+    preview_visible: bool,
+    /// The preview pane's own scroll offset (lines scrolled off the
+    /// top), for [`Scratchpad::preview_node`] — [`quadraui::Markdown`]'s
+    /// `scroll_offset` is app-owned, so this is where the host keeps it
+    /// between frames.
+    preview_scroll: usize,
 }
 
 /// A fresh keymap of kind `keymap`, for a new editor or a runtime switch.
@@ -267,6 +289,8 @@ impl Tab {
             known_disk_text: None,
             saved_node_id: None,
             restored_dirty: false,
+            preview_visible: false,
+            preview_scroll: 0,
         }
     }
 
@@ -289,6 +313,8 @@ impl Tab {
             known_disk_text: Some(decoded.text),
             saved_node_id: None,
             restored_dirty: false,
+            preview_visible: false,
+            preview_scroll: 0,
         }
     }
 
@@ -333,6 +359,8 @@ impl Tab {
             known_disk_text,
             saved_node_id: None,
             restored_dirty: restored.modified,
+            preview_visible: false,
+            preview_scroll: 0,
         };
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
@@ -593,6 +621,9 @@ enum ScratchpadMsg {
     /// Clicking the status bar's line-ending segment: cycles the active
     /// tab's ending CRLF → LF → CR → CRLF.
     CycleLineEnding,
+    /// The markdown preview pane reported a scroll — see
+    /// [`Tab::preview_scroll`].
+    PreviewScrolled(usize),
 }
 
 /// The tab strip and editor shown in the window: one [`Tab`] per
@@ -902,6 +933,35 @@ impl Scratchpad {
         }
     }
 
+    /// Ctrl+Shift+V (#16): flips the active tab's own preview pane open
+    /// or closed — see [`Tab::preview_visible`].
+    fn toggle_preview(&mut self) {
+        let tab = self.active_tab_mut();
+        tab.preview_visible = !tab.preview_visible;
+    }
+
+    /// The markdown preview pane shown beside the editor while
+    /// [`Tab::preview_visible`] is set: a read-only [`quadraui::Markdown`]
+    /// rendering the active tab's own current text through
+    /// `quadraui::compose::markdown::render_markdown_to_styled` — rebuilt
+    /// from [`Self::view`] every frame, so typing in the editor updates
+    /// it with no refresh step of its own.
+    fn preview_node(&self) -> Node<ScratchpadMsg> {
+        let tab = self.active_tab();
+        let mut preview = Markdown::new(WidgetId::new(PREVIEW_ID), tab.editor.text());
+        preview.scroll_offset = tab.preview_scroll;
+        widget(preview)
+            .on(|id, event| match event {
+                UiEvent::TextDisplay(widget_id, TextDisplayEvent::Scrolled { new_offset })
+                    if *widget_id == id =>
+                {
+                    Some(ScratchpadMsg::PreviewScrolled(*new_offset))
+                }
+                _ => None,
+            })
+            .content()
+    }
+
     /// The status bar shown below the editor: on the left the active
     /// keymap (click to switch it — see [`QuadpadApp::toggle_keymap`])
     /// followed, while the keymap reports one, by its mode (Vim's
@@ -982,7 +1042,12 @@ impl View for Scratchpad {
             rows.push(text(EXTERNAL_CHANGE_WARNING));
         }
         rows.push(self.tab_bar_node());
-        rows.push(self.active_tab().editor.node(ScratchpadMsg::Editor));
+        let editor = self.active_tab().editor.node(ScratchpadMsg::Editor);
+        if self.active_tab().preview_visible {
+            rows.push(row([editor, self.preview_node()]));
+        } else {
+            rows.push(editor);
+        }
         rows.push(self.status_bar_node());
         column(rows)
     }
@@ -1003,6 +1068,9 @@ impl View for Scratchpad {
                 self.close_tab(self.active);
             }
             ScratchpadMsg::CycleTab(delta) => self.cycle(delta),
+            ScratchpadMsg::PreviewScrolled(offset) => {
+                self.active_tab_mut().preview_scroll = offset;
+            }
             ScratchpadMsg::CycleLineEnding => {
                 let tab = self.active_tab_mut();
                 let next = tab.line_endings.default_ending().next();
@@ -1895,6 +1963,26 @@ impl AppLogic for QuadpadApp {
 
     fn setup(&mut self, backend: &mut dyn Backend) {
         backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+        // Ctrl+Shift+V (#16): registering it as a `Global` accelerator is
+        // what makes it reach `Self::handle` as `UiEvent::Accelerator` at
+        // all — `crate::runtime::preprocess_event`'s own built-in
+        // Ctrl+V/Ctrl+Shift+V paste interception (shift-tolerant by
+        // design, so it swallows *both*) runs ahead of a focused
+        // `EditorWidget`'s own key handling and claims a raw
+        // `UiEvent::KeyPressed` for this exact chord unconditionally,
+        // before a bespoke `KeyPressed`-matching shortcut method (the
+        // shape every other shortcut in this file uses) would ever see
+        // it. A registered accelerator pre-empts that: accelerator
+        // matching runs *before* the paste interception in the same
+        // pipeline, rewriting the key press to `UiEvent::Accelerator`
+        // first, so the paste step's own `if let UiEvent::KeyPressed`
+        // check no longer matches.
+        backend.register_accelerator(&Accelerator {
+            id: AcceleratorId::new(PREVIEW_ACCELERATOR_ID),
+            binding: KeyBinding::Literal("Ctrl+Shift+V".to_string()),
+            scope: AcceleratorScope::Global,
+            label: Some("Toggle Markdown Preview".to_string()),
+        });
         // Establishes the real zoom-reset baseline [`Self::apply_zoom`]
         // computes from: `quadraui::Backend::set_editor_font`'s own doc
         // calls for exactly this ("call once from setup() for a static
@@ -2013,6 +2101,14 @@ impl AppLogic for QuadpadApp {
                 if *id == WidgetId::new(STATUS_BAR_ID) && *seg_id == WidgetId::new(KEYMAP_ACTION_ID)
         ) {
             self.toggle_keymap();
+            Reaction::Redraw
+        } else if matches!(
+            &event,
+            UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID
+        ) {
+            // Ctrl+Shift+V (#16) — see `Self::setup`'s registration for
+            // why this arrives as `Accelerator`, never a raw `KeyPressed`.
+            self.run.toggle_preview();
             Reaction::Redraw
         } else if let UiEvent::OpenRequested { files, .. } = event {
             // `urls` is ignored — quadpad opens files, not links. A
