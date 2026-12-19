@@ -226,6 +226,78 @@ fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
     );
 }
 
+/// Restarting with a modified file-backed tab restores not just its
+/// unsaved text but its modified marker too: the restored tab still
+/// shows the dirty dot, and Ctrl+W still refuses to close it — the same
+/// as it would have before the restart — rather than discarding the
+/// edit into a buffer file about to be pruned while the real file on
+/// disk keeps its old content.
+#[test]
+fn restart_restores_the_modified_marker_so_ctrl_w_still_refuses_to_close() {
+    let data_dir = tempfile::tempdir().expect("persistence data dir");
+    let file_dir = cwd_tempdir();
+    let filename = "quadpad_issue8_restart_modified_target.txt";
+    let path = file_dir.path().join(filename);
+    std::fs::write(&path, "original content").expect("write fixture");
+
+    {
+        let mut tui = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+        tui.queue_dialog_events(dialog_type_and_enter(filename));
+        tui.ctrl_char('o');
+        tui.ctrl_char('a');
+        tui.type_text("edited but never saved");
+    } // dropped here, with no Ctrl+S — the restored tab must still be dirty.
+
+    let mut restored = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+    assert!(
+        restored.screen_has("●"),
+        "the restored tab must still show its modified marker:\n{}",
+        restored.screen()
+    );
+
+    restored.ctrl_char('w');
+    assert!(
+        restored.screen_has("edited but never saved"),
+        "Ctrl+W must refuse to close a tab restored with unsaved edits:\n{}",
+        restored.screen()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read original file"),
+        "original content",
+        "the real file on disk must stay untouched since there was no Ctrl+S"
+    );
+}
+
+/// A file with a NUL byte is binary content `crate::encoding::decode`
+/// refuses, per CLAUDE.md's "a file with NUL bytes … is refused with a
+/// clear message" — [`QuadpadApp::open_file`] shows that through a
+/// message dialog. The dialog's own nested draw-and-read loop resolves
+/// (and the next repaint covers) before control returns here, so what's
+/// left to assert black-box is the one behaviour that survives: the
+/// refused content never opens a tab.
+#[test]
+fn opening_a_binary_file_does_not_open_a_tab() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue8_binary_target.bin";
+    std::fs::write(dir.path().join(filename), b"abc\0def").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+
+    assert_eq!(
+        tui.inventory().count(filename),
+        0,
+        "a refused binary file must not open a tab named after it:\n{}",
+        tui.screen()
+    );
+    assert!(
+        tui.screen_has("Untitled"),
+        "the original empty scratchpad must still be the only tab:\n{}",
+        tui.screen()
+    );
+}
+
 /// A file-backed tab whose file was deleted between launches restores
 /// as an editable tab marked missing, with its own text intact.
 #[test]
