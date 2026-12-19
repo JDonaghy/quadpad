@@ -5,11 +5,11 @@
 //! (CLAUDE.md's testing rule). Locates things with `screen_has`, never a
 //! literal `click(x, y)`.
 
-use quadpad_core::QuadpadApp;
+use quadpad_core::{QuadpadApp, TAB_BAR_ID};
 use quadraui::gtk::testing::GtkDriver;
-use quadraui::testing::{ConformanceDriver, DriverInput};
+use quadraui::testing::{Anchor, ConformanceDriver, DriverInput};
 use quadraui::tui::testing::TuiDriver;
-use quadraui::{Key, Modifiers, NamedKey, UiEvent};
+use quadraui::{AppLogic, Key, Modifiers, NamedKey, UiEvent, WidgetId};
 
 const COLS: u16 = 60;
 const ROWS: u16 = 16;
@@ -63,6 +63,26 @@ fn ctrl_enter<D: DriverInput>(d: &mut D) {
         },
         repeat: false,
     });
+}
+
+/// Center of tab `idx` in the strip addressed by [`TAB_BAR_ID`] — every
+/// tab here is labelled `"Untitled"`, so two tabs are indistinguishable
+/// by text alone and [`ConformanceDriver::click_text`] can't target one
+/// specifically.
+trait TabCenter {
+    fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)>;
+}
+
+impl<A: AppLogic> TabCenter for TuiDriver<A> {
+    fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)> {
+        self.tab_center(&WidgetId::new(TAB_BAR_ID), idx)
+    }
+}
+
+impl<A: AppLogic> TabCenter for GtkDriver<A> {
+    fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)> {
+        self.tab_center(&WidgetId::new(TAB_BAR_ID), idx)
+    }
 }
 
 /// Typing a query into a freshly opened find bar shows the match count
@@ -226,5 +246,117 @@ fn replace_all_is_one_undo_step_on_tui_and_gtk() {
     assert!(
         not_double_undone,
         "GTK: one undo should fully revert Replace All, leaving no 'qux'"
+    );
+}
+
+/// Editing the document after a match is found, but before Replace
+/// fires, shifts that match's real position without ever re-running a
+/// search. Replace must notice the cached `[start, end)` no longer
+/// covers the query it was found for and do nothing, rather than
+/// deleting/inserting over whatever text happens to sit there now. The
+/// overlay stays open (and painted on top of the editor) for the whole
+/// scenario, so the final check closes it first — same as every other
+/// test here — before reading the document's own text back off the
+/// screen.
+fn replace_current_after_editing_the_document_does_not_corrupt_text<D: ConformanceDriver>(
+    d: &mut D,
+) -> (bool, bool) {
+    d.type_text("foo bar");
+    ctrl_h(d);
+    d.type_text("bar");
+    ConformanceDriver::press_named(d, NamedKey::Tab);
+    d.type_text("qux");
+    // Click back into the editor's own text — not the overlay, which
+    // stays open and keeps pointing at "bar" at column 4 — and type
+    // before the match, shifting it to column 6 without the overlay
+    // ever finding out. `LeftEdge` lands the caret at "foo"'s own
+    // column 0, so the insert lands before every character of it.
+    d.click_text_at("foo", Anchor::LeftEdge);
+    d.type_text("xx");
+    // "R1" (`FindReplacePanel::replace_one_glyph`) reports
+    // `FindReplaceEvent::ReplaceCurrent` the same way Enter in the
+    // replace field does, without needing focus moved back onto it.
+    d.click_text("R1");
+    ConformanceDriver::press_named(d, NamedKey::Escape);
+    let intact = d.screen_has("xxfoo bar");
+    let no_replacement_leaked_in = !d.screen_has("qux");
+    (intact, no_replacement_leaked_in)
+}
+
+#[test]
+fn replace_current_after_editing_the_document_does_not_corrupt_text_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (intact, no_qux) =
+        replace_current_after_editing_the_document_does_not_corrupt_text(&mut tui);
+    assert!(
+        intact,
+        "TUI: Replace must not touch text at the match's old, now-stale position"
+    );
+    assert!(no_qux, "TUI: a stale match must not get replaced at all");
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (intact, no_qux) =
+        replace_current_after_editing_the_document_does_not_corrupt_text(&mut gtk);
+    assert!(
+        intact,
+        "GTK: Replace must not touch text at the match's old, now-stale position"
+    );
+    assert!(no_qux, "GTK: a stale match must not get replaced at all");
+}
+
+/// Searching on one tab, switching to another by clicking the tab strip
+/// (the overlay stays open through it), then Replace All must not apply
+/// the first tab's match positions to the second tab's document. Both
+/// tabs' text is the same length on purpose, so a buggy Replace All
+/// applying the wrong tab's ranges still lands in bounds and corrupts
+/// real text instead of erroring out. Escaping at the end to close the
+/// overlay before the final check is the same pattern every other test
+/// here uses before reading document text back off the screen.
+fn replace_all_after_switching_tabs_leaves_the_other_tab_alone<
+    D: ConformanceDriver + DriverInput + TabCenter,
+>(
+    d: &mut D,
+) -> (bool, bool) {
+    d.type_text("foo bar foo");
+    ConformanceDriver::ctrl_char(d, 'n');
+    d.type_text("hello world");
+    let (x, y) = d.nth_tab_center(0).expect("the first tab is painted");
+    d.click(x, y);
+    ctrl_h(d);
+    d.type_text("foo");
+    ConformanceDriver::press_named(d, NamedKey::Tab);
+    d.type_text("qux");
+    // Switches to the second tab without ever closing the overlay or
+    // re-running the search — `FindState::matches` still holds the
+    // first tab's own two "foo" matches.
+    let (x, y) = d.nth_tab_center(1).expect("the second tab is painted");
+    d.click(x, y);
+    d.click_text("R*");
+    ConformanceDriver::press_named(d, NamedKey::Escape);
+    (d.screen_has("hello world"), !d.screen_has("qux"))
+}
+
+#[test]
+fn replace_all_after_switching_tabs_leaves_the_other_tab_alone_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (intact, no_qux) = replace_all_after_switching_tabs_leaves_the_other_tab_alone(&mut tui);
+    assert!(
+        intact,
+        "TUI: Replace All on the wrong tab's matches must not corrupt this tab's own text"
+    );
+    assert!(
+        no_qux,
+        "TUI: the other tab's query-less document must not get replaced at all"
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (intact, no_qux) = replace_all_after_switching_tabs_leaves_the_other_tab_alone(&mut gtk);
+    assert!(
+        intact,
+        "GTK: Replace All on the wrong tab's matches must not corrupt this tab's own text"
+    );
+    assert!(
+        no_qux,
+        "GTK: the other tab's query-less document must not get replaced at all"
     );
 }

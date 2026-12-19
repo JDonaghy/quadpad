@@ -530,8 +530,13 @@ struct FindState {
     visible: bool,
     /// Every match of [`FindReplacePanel::query`] in the active tab's
     /// document, in reading order — recomputed by [`QuadpadApp::search`]/
-    /// [`QuadpadApp::step`] whenever the query, the case-sensitivity
-    /// toggle, or the document itself changes.
+    /// [`QuadpadApp::step`] whenever the query changes, the
+    /// case-sensitivity toggle flips, or a nav/replace action runs.
+    /// Typing into the editor, or switching tabs, does *not* recompute
+    /// it on its own — [`QuadpadApp::replace_current`]/
+    /// [`QuadpadApp::replace_all`] re-validate against the active tab's
+    /// document right before touching it rather than trusting this
+    /// field blindly.
     matches: Vec<find::Match>,
     /// Index into [`Self::matches`] the cursor is currently parked on.
     current: Option<usize>,
@@ -750,10 +755,47 @@ impl QuadpadApp {
             .current
             .and_then(|i| self.find.matches.get(i))
             .map_or(self.find.anchor, |m| m.start);
+        self.step_from(from, forward);
+    }
+
+    /// [`Self::step`]'s body, taking the position to step from
+    /// explicitly rather than deriving it from [`FindState::current`] —
+    /// what [`Self::replace_current`] needs to continue past the match it
+    /// just replaced instead of re-landing on it.
+    fn step_from(&mut self, from: Pos, forward: bool) {
         self.recompute_matches();
         self.find.current = find::nearest_match(&self.find.matches, from, forward);
         self.sync_match_info();
         self.jump_to_current();
+    }
+
+    /// Re-validates [`FindState::current`] against the active tab's
+    /// document right before a replace touches it, and returns the match
+    /// to replace if it's still genuinely there.
+    ///
+    /// [`FindState::matches`] can be stale in two ways neither
+    /// [`Self::search`] nor [`Self::step`] catches on their own: the user
+    /// may have edited the document (typing before the match shifts its
+    /// real position without ever re-running a search), or the active
+    /// tab may have changed since the overlay last searched (switching
+    /// tabs doesn't close it). Recomputing matches fresh against whatever
+    /// tab is active *now* and keeping only the previously-selected match
+    /// if it's still in that fresh list, position and text both, makes
+    /// both cases safe: an edited-around match or a different tab's
+    /// matches won't coincidentally reappear at the exact same
+    /// `[start, end)`, so a mismatch here means there's nothing safe to
+    /// replace rather than a guess at what moved where.
+    fn current_match_for_replace(&mut self) -> Option<find::Match> {
+        let stale = self
+            .find
+            .current
+            .and_then(|i| self.find.matches.get(i))
+            .copied();
+        self.recompute_matches();
+        let found = stale.filter(|m| self.find.matches.contains(m))?;
+        self.find.current = self.find.matches.iter().position(|m| m == &found);
+        self.sync_match_info();
+        Some(found)
     }
 
     /// Selects [`FindState::current`]'s match in the active tab and
@@ -778,12 +820,12 @@ impl QuadpadApp {
     }
 
     /// Replaces the current match with the replacement text, as one
-    /// undo step, then steps forward from right before it so the match
-    /// after it (shifted, if the replacement is a different length)
-    /// becomes current.
+    /// undo step, then steps forward from right past it so the match
+    /// after it (shifted, if the replacement is a different length, and
+    /// even if the replacement itself contains the query) becomes
+    /// current rather than re-matching inside what was just inserted.
     fn replace_current(&mut self) {
-        let Some(idx) = self.find.current else { return };
-        let Some(&m) = self.find.matches.get(idx) else {
+        let Some(m) = self.current_match_for_replace() else {
             return;
         };
         let replacement = self.find.panel.replacement.clone();
@@ -792,12 +834,17 @@ impl QuadpadApp {
             find::replace_one(doc, m, &replacement);
         }
         tab.resync_line_endings();
-        self.step(true);
+        let after = Pos::new(m.start.line, m.start.col + replacement.chars().count());
+        self.step_from(after, true);
     }
 
     /// Replaces every match with the replacement text, as a single undo
-    /// step covering the whole document.
+    /// step covering the whole document. Recomputes matches fresh
+    /// against the active tab's document first — see
+    /// [`Self::current_match_for_replace`]'s doc for why
+    /// [`FindState::matches`] alone can't be trusted here either.
     fn replace_all(&mut self) {
+        self.recompute_matches();
         if self.find.matches.is_empty() {
             return;
         }
@@ -808,6 +855,7 @@ impl QuadpadApp {
             find::replace_all(doc, &matches, &replacement);
         }
         tab.resync_line_endings();
+        self.find.current = None;
         self.step(true);
     }
 
