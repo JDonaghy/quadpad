@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,10 +40,18 @@ const BUFFERS_DIR: &str = "buffers";
 /// before writing — see [`DebounceGate`].
 pub(crate) const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 
+/// The longest [`DebounceGate::should_flush`] ever lets a save wait,
+/// even while edits keep arriving faster than [`SAVE_DEBOUNCE`] apart —
+/// see [`DebounceGate`]'s doc. Bounds how much a `kill -9` between
+/// edits during a continuous burst (steady typing, or anything else
+/// that marks state dirty) can lose.
+pub(crate) const SAVE_MAX_WAIT: Duration = Duration::from_secs(5);
+
 /// One tab to persist, owned rather than borrowed: [`Store::save`] is
 /// called from a debounced tick, well after the moment the data was
 /// read off the live `Tab`, so there is nothing left to borrow from by
 /// then.
+#[derive(PartialEq)]
 pub(crate) struct PendingTab {
     pub id: u64,
     pub text: String,
@@ -226,14 +234,32 @@ fn buffer_id_from_path(path: &Path) -> Option<u64> {
     path.file_stem()?.to_str()?.parse().ok()
 }
 
+/// Writes `bytes` to a temp file next to `path`, fsyncs it, renames it
+/// onto `path`, then fsyncs the containing directory — so the rename
+/// itself, not just the temp file's contents, is still there after a
+/// crash or power loss (the issue title's "survive … reboot"). Without
+/// the fsyncs, a filesystem is free to reorder the rename ahead of the
+/// data actually reaching disk.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let tmp = path.with_file_name(format!(".{name}.tmp"));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    // Best-effort: opening a directory as a file to fsync it fails on
+    // some platforms (e.g. Windows). When it does, the rename has still
+    // happened — just without the extra guarantee that it alone
+    // survives a crash right after.
+    if let Some(dir) = path.parent().and_then(|parent| fs::File::open(parent).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Deletes every file directly under `dir` whose name isn't `<id>.txt`
@@ -256,23 +282,39 @@ fn prune_orphan_buffers(dir: &Path, keep: &HashSet<u64>) {
 /// [`DebounceGate::mark_dirty`] was last called, before signalling a
 /// save is due — reset on every [`DebounceGate::mark_dirty`] call, so a
 /// burst of edits writes once after the burst settles rather than once
-/// per edit.
+/// per edit. Also bounded by `max_wait` (fixed from the *first* dirty
+/// mark in the current burst, never reset by a later one): without it,
+/// edits arriving faster than `delay` apart — steady typing, say — would
+/// push the deadline out forever and a `kill -9` could lose the whole
+/// session, not just the debounce window the issue's acceptance
+/// criterion bounds the loss to.
 pub(crate) struct DebounceGate {
     delay: Duration,
+    max_wait: Duration,
+    /// Reset on every [`Self::mark_dirty`] — the debounce half of the
+    /// deadline.
     dirty_since: Option<Instant>,
+    /// Set once per burst, on the first [`Self::mark_dirty`] after a
+    /// [`Self::clear`] — the max-wait half of the deadline.
+    first_dirty: Option<Instant>,
 }
 
 impl DebounceGate {
-    pub fn new(delay: Duration) -> Self {
+    pub fn new(delay: Duration, max_wait: Duration) -> Self {
         Self {
             delay,
+            max_wait,
             dirty_since: None,
+            first_dirty: None,
         }
     }
 
-    /// Marks state as changed as of `now`, pushing the save deadline out
-    /// by `delay` from here.
+    /// Marks state as changed as of `now`, pushing the debounce deadline
+    /// out by `delay` from here. The max-wait deadline doesn't move: it
+    /// stays `max_wait` after whichever `mark_dirty` call started this
+    /// burst (the one following the last [`Self::clear`]).
     pub fn mark_dirty(&mut self, now: Instant) {
+        self.first_dirty.get_or_insert(now);
         self.dirty_since = Some(now);
     }
 
@@ -281,10 +323,17 @@ impl DebounceGate {
         self.dirty_since.is_some()
     }
 
-    /// Whether `delay` has elapsed since the last [`Self::mark_dirty`].
+    /// Whether `delay` has elapsed since the last [`Self::mark_dirty`],
+    /// or `max_wait` has elapsed since the burst's first one.
     pub fn should_flush(&self, now: Instant) -> bool {
-        self.dirty_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= self.delay)
+        let Some(since) = self.dirty_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) >= self.delay {
+            return true;
+        }
+        self.first_dirty
+            .is_some_and(|first| now.saturating_duration_since(first) >= self.max_wait)
     }
 
     /// How much longer until [`Self::should_flush`] would answer `true`,
@@ -292,9 +341,17 @@ impl DebounceGate {
     /// (`Reaction::RedrawAfter`) exactly when the save is due, instead
     /// of relying on a backend's own idle-poll cadence.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
-        self.dirty_since.map(|since| {
-            self.delay
-                .saturating_sub(now.saturating_duration_since(since))
+        let since = self.dirty_since?;
+        let debounce_left = self
+            .delay
+            .saturating_sub(now.saturating_duration_since(since));
+        let max_wait_left = self.first_dirty.map(|first| {
+            self.max_wait
+                .saturating_sub(now.saturating_duration_since(first))
+        });
+        Some(match max_wait_left {
+            Some(max_wait_left) => debounce_left.min(max_wait_left),
+            None => debounce_left,
         })
     }
 
@@ -302,6 +359,7 @@ impl DebounceGate {
     /// dirty as of when it read the state.
     pub fn clear(&mut self) {
         self.dirty_since = None;
+        self.first_dirty = None;
     }
 }
 
@@ -457,6 +515,30 @@ mod tests {
     }
 
     #[test]
+    fn an_index_from_a_newer_format_version_recovers_from_buffers_like_a_corrupt_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "alpha"), pending(1, "beta")], 1, 2);
+
+        // Hand-edit the saved index's `format_version` to one this
+        // build doesn't know how to read — same fallback path as a
+        // genuinely corrupt index, not a panic or silently-wrong data.
+        let bytes = fs::read(dir.path().join(INDEX_FILE)).unwrap();
+        let mut index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        index["format_version"] = serde_json::json!(FORMAT_VERSION + 1);
+        fs::write(dir.path().join(INDEX_FILE), index.to_string()).unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.index_recovered);
+        let texts: Vec<&str> = loaded.tabs.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["alpha", "beta"]);
+        assert_eq!(
+            loaded.active, 0,
+            "layout is not carried over from a version it can't read"
+        );
+    }
+
+    #[test]
     fn a_missing_index_with_surviving_buffer_files_still_recovers_them() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
@@ -500,7 +582,7 @@ mod tests {
     #[test]
     fn debounce_gate_flushes_only_once_the_delay_has_elapsed_since_the_last_edit() {
         let base = Instant::now();
-        let mut gate = DebounceGate::new(Duration::from_millis(500));
+        let mut gate = DebounceGate::new(Duration::from_millis(500), Duration::from_secs(60));
         assert!(!gate.is_dirty());
 
         gate.mark_dirty(base);
@@ -515,5 +597,48 @@ mod tests {
         gate.clear();
         assert!(!gate.is_dirty());
         assert!(!gate.should_flush(base + Duration::from_millis(999_999)));
+    }
+
+    #[test]
+    fn debounce_gate_flushes_at_max_wait_even_under_continuous_edits() {
+        let base = Instant::now();
+        let mut gate = DebounceGate::new(Duration::from_millis(500), Duration::from_secs(2));
+        gate.mark_dirty(base);
+
+        // Keep re-dirtying faster than `delay` apart, every 300ms up to
+        // (but not past) `max_wait` — on its own this would push the
+        // debounce deadline out forever.
+        for step in 1..=5 {
+            let now = base + Duration::from_millis(300 * step);
+            gate.mark_dirty(now);
+            assert!(
+                !gate.should_flush(now),
+                "max_wait hasn't elapsed yet, and the debounce keeps getting pushed out"
+            );
+        }
+
+        // `max_wait` since the *first* mark_dirty in this burst (`base`)
+        // forces a flush even though edits are still arriving under
+        // `delay` apart.
+        let now = base + Duration::from_millis(2_100);
+        gate.mark_dirty(now);
+        assert!(
+            gate.should_flush(now),
+            "max_wait since the burst's first edit must force a flush"
+        );
+    }
+
+    #[test]
+    fn debounce_gate_max_wait_restarts_after_a_clear() {
+        let base = Instant::now();
+        let mut gate = DebounceGate::new(Duration::from_millis(500), Duration::from_secs(2));
+        gate.mark_dirty(base);
+        gate.clear();
+
+        // A fresh burst gets its own max_wait window, not one measured
+        // from the previous burst's first edit.
+        let restart = base + Duration::from_secs(10);
+        gate.mark_dirty(restart);
+        assert!(!gate.should_flush(restart + Duration::from_millis(100)));
     }
 }
