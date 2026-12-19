@@ -24,6 +24,13 @@ quadraui-text = { workspace = true }
 # crate to the build.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# F5's "insert date/time" (#13): `ZonedDateTime::now()` reads the local
+# wall clock through the system tz database (default features), unlike
+# `time`'s `now_local()`, which is unsound on a multi-threaded Unix
+# process and gated behind an explicit unsafe opt-in. Already in this
+# workspace's dependency graph (pulled in transitively by `quadraui`'s
+# own `trash` dependency), so this adds no new crate to the build.
+jiff = "1"
 
 [dev-dependencies]
 # Black-box tests drive the app through both headless conformance
