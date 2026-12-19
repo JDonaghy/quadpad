@@ -40,6 +40,21 @@ fn moves_focus_off_editor(event: &UiEvent) -> bool {
     )
 }
 
+/// Whether `a` and `b` name the same file, for deduping an open request
+/// against an already-open tab (see [`Scratchpad::tab_index_for_path`]).
+/// Canonicalising both sides handles a relative argument against a
+/// restored tab's absolute path, and a `..`/symlink detour either might
+/// take; when either side can't be canonicalised (the file is gone, or
+/// was never written — [`Tab::missing`], or a brand new path that
+/// doesn't exist yet), falls back to plain equality so two identical
+/// not-yet-existing paths still match.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Addresses the editor widget for whichever tab is active. Every tab's
 /// `EditorWidget` is built with this same id: only the active tab's is
 /// ever placed in the view tree, so there is never a collision, and
@@ -476,6 +491,17 @@ impl Scratchpad {
         }
     }
 
+    /// The index of the tab backed by `path`, if one is already open —
+    /// via [`same_file`], so a relative argument and the absolute path a
+    /// restored or previously-opened tab carries still match. Used by
+    /// [`QuadpadApp::open_path`] so opening a file that's already open
+    /// activates its tab instead of adding a duplicate.
+    fn tab_index_for_path(&self, path: &std::path::Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.path.as_deref().is_some_and(|p| same_file(p, path)))
+    }
+
     /// Activates the tab `delta` positions from the active one, wrapping
     /// at both ends.
     fn cycle(&mut self, delta: isize) {
@@ -774,6 +800,11 @@ pub struct QuadpadApp {
     /// hit-testing the overlay relies on a render having happened since
     /// it opened, which every runner does before delivering more input.
     find_rect: Cell<Rect>,
+    /// Files a command-line launch asked opened, not yet processed —
+    /// set by [`Self::with_cli_args`], drained by [`Self::setup`] once a
+    /// [`Backend`] exists to show an open-failure dialog through. Empty
+    /// once `setup` has run.
+    cli_open: Vec<PathBuf>,
 }
 
 impl Default for QuadpadApp {
@@ -795,6 +826,7 @@ impl QuadpadApp {
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
+            cli_open: Vec::new(),
         }
     }
 
@@ -820,7 +852,20 @@ impl QuadpadApp {
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
+            cli_open: Vec::new(),
         }
+    }
+
+    /// Queues `paths` (`quadpad file.txt`'s `argv`, classified by the
+    /// caller) to open at startup — [`Self::setup`] processes them once
+    /// a [`Backend`] exists. Each lands in a new tab alongside whatever
+    /// [`Self::with_persistence`] already restored, in order, with the
+    /// last one active; one already open (by [`same_file`]) activates
+    /// its existing tab instead of duplicating it. A platform binary
+    /// calls this before handing the app to its runner.
+    pub fn with_cli_args(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.cli_open = paths.into_iter().collect();
+        self
     }
 
     /// Writes the current state now, regardless of the debounce
@@ -1092,14 +1137,9 @@ impl QuadpadApp {
         }
     }
 
-    /// Ctrl+O: shows a file-open dialog and, if a path was chosen, reads
-    /// and decodes it (through [`persistence::read_file`]/
-    /// [`crate::encoding::decode`]) and opens it in a new tab. A
-    /// cancelled dialog leaves the tab strip untouched with no message;
-    /// an unreadable file or one [`crate::encoding::decode`] refuses
-    /// (binary content, bad encoding) leaves it untouched too, but shows
-    /// a message dialog saying why, per CLAUDE.md's "a file that fails
-    /// to decode shows a clear message and is not opened".
+    /// Ctrl+O: shows a file-open dialog and, if a path was chosen, hands
+    /// it to [`Self::open_path`]. A cancelled dialog leaves the tab
+    /// strip untouched with no message.
     fn open_file(&mut self, backend: &mut dyn Backend) -> Reaction {
         let Some(path) = backend
             .services()
@@ -1107,6 +1147,28 @@ impl QuadpadApp {
         else {
             return Reaction::Redraw;
         };
+        self.open_path(path, backend);
+        Reaction::Redraw
+    }
+
+    /// Opens `path` — a command-line argument (at launch, via
+    /// [`Self::cli_open`]/[`Self::setup`]) or a running instance's
+    /// [`UiEvent::OpenRequested`] — the same way Ctrl+O's dialog does:
+    /// reads and decodes it (through [`persistence::read_file`]/
+    /// [`crate::encoding::decode`]) and opens it in a new tab right
+    /// after the active one, making it active. If `path` is already
+    /// open (by [`same_file`]), activates that tab instead of adding a
+    /// duplicate — neither reads the file again nor disturbs its
+    /// existing content. An unreadable file or one
+    /// [`crate::encoding::decode`] refuses (binary content, bad
+    /// encoding) leaves the tab strip untouched, but shows a message
+    /// dialog saying why, per CLAUDE.md's "a file that fails to decode
+    /// shows a clear message and is not opened".
+    fn open_path(&mut self, path: PathBuf, backend: &mut dyn Backend) {
+        if let Some(index) = self.run.tab_index_for_path(&path) {
+            self.run.activate(index);
+            return;
+        }
         let bytes = match persistence::read_file(&path) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -1115,7 +1177,7 @@ impl QuadpadApp {
                     "Can't open file",
                     format!("{} couldn't be opened: {err}", path.display()),
                 );
-                return Reaction::Redraw;
+                return;
             }
         };
         match crate::encoding::decode(&bytes) {
@@ -1126,7 +1188,6 @@ impl QuadpadApp {
                 format!("{} couldn't be opened: {err}", path.display()),
             ),
         }
-        Reaction::Redraw
     }
 
     /// Ctrl+S: writes the active tab straight to its own file if it has
@@ -1210,6 +1271,15 @@ impl AppLogic for QuadpadApp {
 
     fn setup(&mut self, backend: &mut dyn Backend) {
         backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+        // `quadpad file.txt`'s argument, queued by `with_cli_args`
+        // before this app was handed to its runner — opened directly
+        // rather than waiting for a `UiEvent::OpenRequested` a backend
+        // may or may not also deliver for this same launch, so every
+        // platform behaves identically regardless of whether its
+        // runner happens to echo the launch `argv` back as that event.
+        for path in std::mem::take(&mut self.cli_open) {
+            self.open_path(path, backend);
+        }
     }
 
     fn render(&self, backend: &mut dyn Backend, area: Self::AreaId) {
@@ -1282,6 +1352,15 @@ impl AppLogic for QuadpadApp {
                     backend,
                 ),
             }
+        } else if let UiEvent::OpenRequested { files, .. } = event {
+            // `urls` is ignored — quadpad opens files, not links. A
+            // second launch forwarding its own `argv` here is what
+            // "activates it" instead of duplicating it: each already-open
+            // path just activates its existing tab via `open_path`.
+            for path in files {
+                self.open_path(path, backend);
+            }
+            Reaction::Redraw
         } else {
             AppLogic::handle(&mut self.run, event, backend)
         };

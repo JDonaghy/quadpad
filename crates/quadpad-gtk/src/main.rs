@@ -14,10 +14,15 @@ fn main() -> std::process::ExitCode {
     // in. No directory (an unsupported platform, or a resolution
     // failure) falls back to an unpersisted session rather than
     // refusing to start.
+    let cli_args = std::env::args_os().skip(1).map(std::path::PathBuf::from);
     let app = match quadraui::paths::resolve(quadraui::AppPathKind::UserData) {
         Ok(data_dir) => quadpad_core::QuadpadApp::with_persistence(data_dir),
         Err(_) => quadpad_core::QuadpadApp::new(),
-    };
+    }
+    .with_cli_args(cli_args);
+    // `RunConfig::new`'s single-instance dedup defaults on: GTK forwards
+    // a second launch's `argv` to this one as `UiEvent::OpenRequested`
+    // (`QuadpadApp::handle` opens it) instead of starting a new window.
     let config = quadraui::gtk::RunConfig::new(APP_ID, quadpad_core::APP_NAME);
     match quadraui::gtk::run_with(app, config) {
         Ok(()) => std::process::ExitCode::SUCCESS,
