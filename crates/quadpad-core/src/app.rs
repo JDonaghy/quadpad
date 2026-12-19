@@ -15,12 +15,13 @@ use quadraui::{
     StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId,
     Workspace,
 };
-use quadraui_editor::{UndoKind, VsCodeKeymap};
+use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
 use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
+use crate::settings::{self, KeymapSetting, LoadOutcome, Settings};
 
 /// Shown above the tab strip when [`Scratchpad::from_restored`] had to
 /// fall back to scanning `buffers/` directly — see
@@ -105,6 +106,21 @@ const FIND_REPLACE_ID: &str = "quadpad:find-replace";
 /// Addresses the status bar's line-ending segment: clicking it cycles
 /// the active tab's line ending (CRLF → LF → CR → CRLF).
 const LINE_ENDING_ACTION_ID: &str = "quadpad:status:line-ending";
+
+/// Addresses the status bar's keymap segment: clicking it switches
+/// between the VS Code and Vim keymaps and writes the choice to the
+/// settings file.
+const KEYMAP_ACTION_ID: &str = "quadpad:status:keymap";
+
+/// Shown above the tab strip while the settings file can't be read or
+/// parsed; `{}` is the reason. Cleared the next time the file reads
+/// cleanly (on window focus) or the keymap is switched from the status
+/// bar, which rewrites the file.
+fn settings_notice(reason: &str) -> String {
+    format!(
+        "Your settings file couldn't be read ({reason}), so defaults are in use. Your text is unaffected."
+    )
+}
 
 /// Button ids for [`QuadpadApp::confirm_close`]'s Save/Don't Save/Cancel
 /// prompt — compared against [`quadraui::MessageDialogChoice`] rather
@@ -209,7 +225,23 @@ struct Tab {
     restored_dirty: bool,
 }
 
-/// A fresh `VS Code`-keymap editor session on `text`, with
+/// A fresh keymap of kind `keymap`, for a new editor or a runtime switch.
+fn make_keymap(keymap: KeymapSetting) -> Box<dyn Keymap> {
+    match keymap {
+        KeymapSetting::Vscode => Box::new(VsCodeKeymap::new(Default::default())),
+        KeymapSetting::Vim => Box::new(VimKeymap::new(Default::default())),
+    }
+}
+
+/// The [`KeymapSetting`] matching `editor`'s active keymap.
+fn keymap_of(editor: &EditorWidget) -> KeymapSetting {
+    match editor.keymap_name() {
+        "vim" => KeymapSetting::Vim,
+        _ => KeymapSetting::Vscode,
+    }
+}
+
+/// A fresh editor session on `text` driven by `keymap`, with
 /// [`UndoKind::Tree`] rather than [`EditorWidget::vscode`]'s own
 /// [`UndoKind::Linear`] default: `Ctrl+Z`/`Ctrl+Y` behave identically
 /// either way (both just step [`quadraui_editor::Document::undo`]/
@@ -218,20 +250,15 @@ struct Tab {
 /// by a stable id, which is what lets [`Tab::is_modified`] compare the
 /// document's position across a save without [`Tab::mark_saved`] ever
 /// having to clear undo history to fake a clean state.
-fn new_editor(text: &str) -> EditorWidget {
-    EditorWidget::new_with_undo_kind(
-        EDITOR_ID,
-        text,
-        Box::new(VsCodeKeymap::new(Default::default())),
-        UndoKind::Tree,
-    )
+fn new_editor(text: &str, keymap: KeymapSetting) -> EditorWidget {
+    EditorWidget::new_with_undo_kind(EDITOR_ID, text, make_keymap(keymap), UndoKind::Tree)
 }
 
 impl Tab {
-    fn new(id: u64) -> Self {
+    fn new(id: u64, keymap: KeymapSetting) -> Self {
         Self {
             id,
-            editor: new_editor(""),
+            editor: new_editor("", keymap),
             encoding: Encoding::Utf8,
             line_endings: LineEndings::new_for_platform(),
             path: None,
@@ -249,8 +276,8 @@ impl Tab {
     /// [`Self::is_modified`]) until the user actually edits it.
     /// [`Self::known_disk_text`] starts out as this same text, since it
     /// is, right now, exactly what's on disk.
-    fn from_opened(id: u64, path: PathBuf, decoded: DecodedText) -> Self {
-        let editor = new_editor(&decoded.text);
+    fn from_opened(id: u64, path: PathBuf, decoded: DecodedText, keymap: KeymapSetting) -> Self {
+        let editor = new_editor(&decoded.text, keymap);
         Self {
             id,
             editor,
@@ -293,11 +320,11 @@ impl Tab {
     /// `known_disk_text` stays `None` here, and this tab can't detect an
     /// external change until it next saves or is edited back to clean —
     /// an accepted gap, not fixed by this function.
-    fn from_restored(restored: persistence::RestoredTab) -> Self {
+    fn from_restored(restored: persistence::RestoredTab, keymap: KeymapSetting) -> Self {
         let known_disk_text = (!restored.modified).then(|| restored.text.clone());
         let mut tab = Self {
             id: restored.id,
-            editor: new_editor(&restored.text),
+            editor: new_editor(&restored.text, keymap),
             encoding: restored.encoding,
             line_endings: restored.line_endings,
             path: restored.path,
@@ -530,7 +557,7 @@ impl Tab {
         }
         let cursor = self.cursor();
         let scroll = self.scroll();
-        self.editor = new_editor(&decoded.text);
+        self.editor = new_editor(&decoded.text, keymap_of(&self.editor));
         self.encoding = decoded.encoding;
         self.line_endings = decoded.endings;
         self.missing = false;
@@ -585,32 +612,59 @@ struct Scratchpad {
     /// couldn't be read — see [`RECOVERY_NOTICE`] and
     /// [`persistence::Loaded::index_recovered`]'s doc.
     recovery_notice: Option<&'static str>,
+    /// The keymap every tab's editor is driven by — new tabs start with
+    /// it, and [`Self::set_keymap`] switches every open tab to a new one.
+    keymap: KeymapSetting,
+    /// Set while the settings file can't be read — see
+    /// [`settings_notice`].
+    settings_notice: Option<String>,
 }
 
 impl Scratchpad {
-    fn new() -> Self {
+    fn new(keymap: KeymapSetting) -> Self {
         Self {
-            tabs: vec![Tab::new(0)],
+            tabs: vec![Tab::new(0, keymap)],
             active: 0,
             next_id: 1,
             recovery_notice: None,
+            keymap,
+            settings_notice: None,
         }
     }
 
     /// Rebuilds from [`persistence::Store::load`]'s result — falls back
     /// to [`Self::new`]'s single empty tab if `loaded` found nothing to
     /// restore (a brand new data directory).
-    fn from_restored(loaded: Loaded) -> Self {
+    fn from_restored(loaded: Loaded, keymap: KeymapSetting) -> Self {
         if loaded.tabs.is_empty() {
-            return Self::new();
+            return Self::new(keymap);
         }
-        let tabs: Vec<Tab> = loaded.tabs.into_iter().map(Tab::from_restored).collect();
+        let tabs: Vec<Tab> = loaded
+            .tabs
+            .into_iter()
+            .map(|restored| Tab::from_restored(restored, keymap))
+            .collect();
         let active = loaded.active.min(tabs.len() - 1);
         Self {
             tabs,
             active,
             next_id: loaded.next_id,
             recovery_notice: loaded.index_recovered.then_some(RECOVERY_NOTICE),
+            keymap,
+            settings_notice: None,
+        }
+    }
+
+    /// Switches every open tab (and every tab opened from now on) to
+    /// `keymap`. [`EditorWidget::set_keymap`] keeps each view's own
+    /// selections, so no tab's cursor or text moves; a tab already on
+    /// `keymap` is left alone so a vim tab's mode isn't reset.
+    fn set_keymap(&mut self, keymap: KeymapSetting) {
+        self.keymap = keymap;
+        for tab in &mut self.tabs {
+            if keymap_of(&tab.editor) != keymap {
+                tab.editor.set_keymap(make_keymap(keymap));
+            }
         }
     }
 
@@ -650,7 +704,7 @@ impl Scratchpad {
     fn open_tab(&mut self) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.insert(self.active + 1, Tab::new(id));
+        self.tabs.insert(self.active + 1, Tab::new(id, self.keymap));
         self.active += 1;
     }
 
@@ -661,8 +715,10 @@ impl Scratchpad {
     fn open_file_tab(&mut self, path: PathBuf, decoded: DecodedText) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs
-            .insert(self.active + 1, Tab::from_opened(id, path, decoded));
+        self.tabs.insert(
+            self.active + 1,
+            Tab::from_opened(id, path, decoded, self.keymap),
+        );
         self.active += 1;
     }
 
@@ -755,7 +811,7 @@ impl Scratchpad {
             }
             let id = self.next_id;
             self.next_id += 1;
-            self.tabs[index] = Tab::new(id);
+            self.tabs[index] = Tab::new(id, self.keymap);
             return true;
         }
         if !force && self.tabs[index].is_modified() {
@@ -846,8 +902,10 @@ impl Scratchpad {
         }
     }
 
-    /// The status bar shown below the editor: the active keymap on the
-    /// left, and on the right — least important first, most important
+    /// The status bar shown below the editor: on the left the active
+    /// keymap (click to switch it — see [`QuadpadApp::toggle_keymap`])
+    /// followed, while the keymap reports one, by its mode (Vim's
+    /// `Normal`/`Insert`/…); on the right — least important first, most important
     /// (the cursor position) last, so a narrow window drops the encoding
     /// and line-ending segments before ever touching `Ln`/`Col` —
     /// encoding, the (clickable) line-ending summary, and `Ln N, Col M`.
@@ -868,6 +926,14 @@ impl Scratchpad {
             bold: false,
             action_id,
         };
+        let mut left = vec![segment(
+            format!(" {} ", self.keymap_display_name()),
+            Some(WidgetId::new(KEYMAP_ACTION_ID)),
+        )];
+        let mode = tab.editor.mode_label();
+        if !mode.is_empty() {
+            left.push(segment(format!(" {mode} "), None));
+        }
         let right = if let (Some(kind), Some(input)) =
             (tab.editor.prompt_kind(), tab.editor.prompt_input())
         {
@@ -887,20 +953,17 @@ impl Scratchpad {
                 segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
             ]
         };
-        status_bar(
-            [segment(format!(" {} ", self.keymap_display_name()), None)],
-            right,
-        )
-        .id(STATUS_BAR_ID)
-        .on(|id, event| match event {
-            UiEvent::StatusBar(bar_id, StatusBarEvent::SegmentClicked { id: seg_id })
-                if *bar_id == id && *seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) =>
-            {
-                Some(ScratchpadMsg::CycleLineEnding)
-            }
-            _ => None,
-        })
-        .content()
+        status_bar(left, right)
+            .id(STATUS_BAR_ID)
+            .on(|id, event| match event {
+                UiEvent::StatusBar(bar_id, StatusBarEvent::SegmentClicked { id: seg_id })
+                    if *bar_id == id && *seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) =>
+                {
+                    Some(ScratchpadMsg::CycleLineEnding)
+                }
+                _ => None,
+            })
+            .content()
     }
 }
 
@@ -908,9 +971,12 @@ impl View for Scratchpad {
     type Msg = ScratchpadMsg;
 
     fn view(&self) -> Node<Self::Msg> {
-        let mut rows = Vec::with_capacity(4);
+        let mut rows = Vec::with_capacity(6);
         if let Some(notice) = self.recovery_notice {
             rows.push(text(notice));
+        }
+        if let Some(notice) = &self.settings_notice {
+            rows.push(text(notice.clone()));
         }
         if self.active_tab().conflict {
             rows.push(text(EXTERNAL_CHANGE_WARNING));
@@ -1072,6 +1138,12 @@ pub struct QuadpadApp {
     /// [`Self::apply_zoom`]. `0` is that default, matching Ctrl+0's
     /// reset.
     zoom_steps: i32,
+    /// The settings in effect — [`Settings::default`] unless a settings
+    /// file was read cleanly.
+    settings: Settings,
+    /// Where `settings.json` lives: the same data directory as
+    /// [`Self::store`], `None` alongside it for [`Self::new`].
+    data_dir: Option<PathBuf>,
 }
 
 impl Default for QuadpadApp {
@@ -1087,14 +1159,17 @@ impl QuadpadApp {
     /// want a data directory touched at all — every test in this crate
     /// included.
     pub fn new() -> Self {
+        let settings = Settings::default();
         Self {
-            run: Run::new(Scratchpad::new()),
+            run: Run::new(Scratchpad::new(settings.keymap)),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
             cli_open: Vec::new(),
             zoom_steps: 0,
+            settings,
+            data_dir: None,
         }
     }
 
@@ -1111,9 +1186,29 @@ impl QuadpadApp {
     /// already depends on a concrete backend feature, resolves
     /// `AppPathKind::UserData` and hands the result here. A test hands
     /// in a temporary directory instead.
+    ///
+    /// Settings come from `settings.json` in the same directory (see
+    /// [`crate::settings`]). A missing file is written out with the
+    /// defaults, so there is a file to edit; a malformed one is left
+    /// untouched, the defaults are used instead, and a notice says so.
+    /// Either way every buffer is restored exactly as it would be with a
+    /// good settings file.
     pub fn with_persistence(data_dir: impl Into<PathBuf>) -> Self {
-        let store = Store::new(data_dir.into());
-        let scratchpad = Scratchpad::from_restored(store.load());
+        let data_dir = data_dir.into();
+        let (settings, notice) = match settings::load(&data_dir) {
+            LoadOutcome::Loaded(settings) => (settings, None),
+            LoadOutcome::Missing => {
+                let settings = Settings::default();
+                // Best-effort, like every other persistence write: a
+                // failure here still leaves the defaults in effect.
+                let _ = settings::save(&data_dir, &settings);
+                (settings, None)
+            }
+            LoadOutcome::Malformed(reason) => (Settings::default(), Some(settings_notice(&reason))),
+        };
+        let store = Store::new(data_dir.clone());
+        let mut scratchpad = Scratchpad::from_restored(store.load(), settings.keymap);
+        scratchpad.settings_notice = notice;
         Self {
             run: Run::new(scratchpad),
             store: Some(store),
@@ -1122,6 +1217,42 @@ impl QuadpadApp {
             find_rect: Cell::new(Rect::default()),
             cli_open: Vec::new(),
             zoom_steps: 0,
+            settings,
+            data_dir: Some(data_dir),
+        }
+    }
+
+    /// The status bar's keymap segment was clicked: switches to the other
+    /// keymap and writes it to the settings file (when there is one),
+    /// keeping the rest of the settings as they are. Rewriting the file
+    /// replaces a malformed one, so the notice about it is cleared too.
+    fn toggle_keymap(&mut self) {
+        self.settings.keymap = self.settings.keymap.toggled();
+        self.run.set_keymap(self.settings.keymap);
+        if let Some(dir) = &self.data_dir
+            && settings::save(dir, &self.settings).is_ok()
+        {
+            self.run.settings_notice = None;
+        }
+    }
+
+    /// Re-reads the settings file on `WindowFocused(true)`, so an edit
+    /// made to it in another program applies on return — switching the
+    /// keymap in place if it changed. A file that has gone missing
+    /// changes nothing; a malformed one keeps the current settings and
+    /// shows the notice.
+    fn reload_settings(&mut self) {
+        let Some(dir) = &self.data_dir else { return };
+        match settings::load(dir) {
+            LoadOutcome::Loaded(settings) => {
+                self.run.set_keymap(settings.keymap);
+                self.run.settings_notice = None;
+                self.settings = settings;
+            }
+            LoadOutcome::Missing => {}
+            LoadOutcome::Malformed(reason) => {
+                self.run.settings_notice = Some(settings_notice(&reason));
+            }
         }
     }
 
@@ -1876,6 +2007,13 @@ impl AppLogic for QuadpadApp {
                     backend,
                 )
             }
+        } else if matches!(
+            &event,
+            UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
+                if *id == WidgetId::new(STATUS_BAR_ID) && *seg_id == WidgetId::new(KEYMAP_ACTION_ID)
+        ) {
+            self.toggle_keymap();
+            Reaction::Redraw
         } else if let UiEvent::OpenRequested { files, .. } = event {
             // `urls` is ignored — quadpad opens files, not links. A
             // second launch forwarding its own `argv` here is what
@@ -1891,6 +2029,7 @@ impl AppLogic for QuadpadApp {
             // cadence — see `Tab::check_external_change` for what each
             // tab does with what it finds.
             self.run.check_external_changes();
+            self.reload_settings();
             Reaction::Redraw
         } else {
             AppLogic::handle(&mut self.run, event, backend)
@@ -1970,6 +2109,7 @@ mod tests {
             id,
             PathBuf::from(path),
             crate::encoding::decode(text.as_bytes()).unwrap(),
+            KeymapSetting::Vscode,
         )
     }
 
@@ -1990,7 +2130,7 @@ mod tests {
 
     #[test]
     fn mark_saved_clears_modified_and_missing_and_adopts_the_new_path() {
-        let mut tab = Tab::new(0);
+        let mut tab = Tab::new(0, KeymapSetting::Vscode);
         tab.editor
             .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
         tab.missing = true;
@@ -2017,7 +2157,7 @@ mod tests {
 
     #[test]
     fn a_save_does_not_clear_undo_history() {
-        let mut tab = Tab::new(0);
+        let mut tab = Tab::new(0, KeymapSetting::Vscode);
         tab.editor
             .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
         assert_eq!(tab.editor.text(), "x");
@@ -2036,7 +2176,7 @@ mod tests {
 
     #[test]
     fn undoing_past_a_save_point_reports_modified_again() {
-        let mut tab = Tab::new(0);
+        let mut tab = Tab::new(0, KeymapSetting::Vscode);
         tab.editor
             .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
         tab.mark_saved(PathBuf::from("/tmp/saved.txt"));
@@ -2074,7 +2214,7 @@ mod tests {
             missing: false,
             modified: false,
         };
-        let mut tab = Tab::from_restored(restored);
+        let mut tab = Tab::from_restored(restored, KeymapSetting::Vscode);
         assert!(!tab.is_modified());
 
         // Edited by another program while quadpad was closed, before
@@ -2181,7 +2321,7 @@ mod tests {
             missing: false,
             modified: true,
         };
-        let mut tab = Tab::from_restored(restored);
+        let mut tab = Tab::from_restored(restored, KeymapSetting::Vscode);
         assert!(
             tab.is_modified(),
             "a restored tab's persisted modified flag must report dirty even \
@@ -2208,12 +2348,15 @@ mod tests {
             missing: false,
             modified: true,
         };
-        let mut pad = Scratchpad::from_restored(Loaded {
-            tabs: vec![restored],
-            active: 0,
-            next_id: 1,
-            index_recovered: false,
-        });
+        let mut pad = Scratchpad::from_restored(
+            Loaded {
+                tabs: vec![restored],
+                active: 0,
+                next_id: 1,
+                index_recovered: false,
+            },
+            KeymapSetting::Vscode,
+        );
         pad.open_tab(); // a second, clean tab — closing the last tab is refused regardless.
         assert!(
             !pad.close_tab(0),
@@ -2225,7 +2368,7 @@ mod tests {
 
     #[test]
     fn open_file_tab_inserts_right_after_the_active_tab_and_activates_it() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_file_tab(
             PathBuf::from("/tmp/opened.txt"),
             crate::encoding::decode(b"content").unwrap(),
@@ -2247,7 +2390,7 @@ mod tests {
 
     #[test]
     fn new_scratchpad_has_one_clean_tab() {
-        let pad = Scratchpad::new();
+        let pad = Scratchpad::new(KeymapSetting::Vscode);
         assert_eq!(pad.tabs.len(), 1);
         assert_eq!(pad.active, 0);
         assert!(!pad.active_tab().is_modified());
@@ -2255,7 +2398,7 @@ mod tests {
 
     #[test]
     fn open_tab_adds_and_activates_a_new_empty_tab() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_tab();
         assert_eq!(pad.tabs.len(), 2);
         assert_eq!(pad.active, 1);
@@ -2264,7 +2407,7 @@ mod tests {
 
     #[test]
     fn close_tab_refuses_a_modified_tab_but_allows_a_clean_one() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_tab();
         pad.active_tab_mut()
             .editor
@@ -2280,14 +2423,14 @@ mod tests {
 
     #[test]
     fn close_tab_refuses_the_last_remaining_tab() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         assert!(!pad.close_tab(0));
         assert_eq!(pad.tabs.len(), 1);
     }
 
     #[test]
     fn force_close_tab_resets_the_last_remaining_tab_instead_of_refusing() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         let original_id = pad.tabs[0].id;
         pad.active_tab_mut()
             .editor
@@ -2313,7 +2456,7 @@ mod tests {
 
     #[test]
     fn cycle_wraps_at_both_ends() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_tab();
         pad.open_tab();
         assert_eq!(pad.active, 2);
@@ -2331,7 +2474,7 @@ mod tests {
 
     #[test]
     fn typing_enter_grows_the_tracked_line_breaks() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         assert_eq!(pad.active_tab().line_endings.observed().len(), 0);
         pad.update(ScratchpadMsg::Editor(EditorInput::key(
             Key::Named(quadraui::NamedKey::Enter),
@@ -2346,7 +2489,7 @@ mod tests {
 
     #[test]
     fn cycle_line_ending_message_converts_the_active_tab() {
-        let mut pad = Scratchpad::new();
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         let before = pad.active_tab().line_endings.summary();
         pad.update(ScratchpadMsg::CycleLineEnding);
         let after = pad.active_tab().line_endings.summary();
