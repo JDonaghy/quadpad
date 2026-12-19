@@ -1,15 +1,27 @@
 //! quadpad's app skeleton: one window, a tab strip of scratchpads, VS
 //! Code keys.
 
+use std::path::PathBuf;
+use std::time::Instant;
+
 use quadraui::app::{
-    Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, widget,
+    Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, text, widget,
 };
 use quadraui::{
     AppLogic, Backend, Color, FrameTree, Key, Modifiers, Reaction, Rect, StatusBarEvent,
     StatusBarSegment, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
 };
+use quadraui_text::{Pos, Selections};
 
 use crate::encoding::{Encoding, LineEndings};
+use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
+
+/// Shown above the tab strip when [`Scratchpad::from_restored`] had to
+/// fall back to scanning `buffers/` directly — see
+/// [`persistence::Loaded::index_recovered`]'s doc for when that
+/// happens. Stays up for the rest of the session; there is no dismiss
+/// flow yet.
+const RECOVERY_NOTICE: &str = "Your tab layout couldn't be restored (the saved index was damaged), but your text was recovered.";
 
 /// Whether `event` is a tab-bar click (activate or close) that
 /// [`quadraui`]'s runtime already moved keyboard focus away from the
@@ -58,6 +70,11 @@ const UNTITLED: &str = "Untitled";
 /// One scratchpad tab's own editing session, independent of every other
 /// tab's.
 struct Tab {
+    /// Stable across this tab's whole lifetime — [`persistence::Store`]
+    /// uses it as the buffer file's name, so renaming it is not an
+    /// option once a tab has ever been saved. Assigned by
+    /// [`Scratchpad::next_id`], never reused within one run.
+    id: u64,
     editor: EditorWidget,
     /// UTF-8 for every tab today — there is no open-file flow yet to hand
     /// this a decoded [`crate::encoding::DecodedText::encoding`].
@@ -68,12 +85,66 @@ struct Tab {
 }
 
 impl Tab {
-    fn new() -> Self {
+    fn new(id: u64) -> Self {
         Self {
+            id,
             editor: EditorWidget::vscode(EDITOR_ID, ""),
             encoding: Encoding::Utf8,
             line_endings: LineEndings::new_for_platform(),
         }
+    }
+
+    /// Rebuilds a tab from what [`persistence::Store::load`] restored:
+    /// the document seeded with its saved text (so, like
+    /// [`Self::new`]'s empty document, it starts with no undo history —
+    /// restoring that is explicitly out of scope), then its cursor and
+    /// scroll position put back, clamped to the restored text in case
+    /// it shrank somehow between saves.
+    fn from_restored(restored: persistence::RestoredTab) -> Self {
+        let mut tab = Self {
+            id: restored.id,
+            editor: EditorWidget::vscode(EDITOR_ID, &restored.text),
+            encoding: restored.encoding,
+            line_endings: restored.line_endings,
+        };
+        let (line, col) = tab.clamp_pos(restored.cursor);
+        let view_id = tab.editor.view_id();
+        if let Some(view) = tab.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::cursor(Pos::new(line, col)));
+            view.set_scroll(restored.scroll.0, restored.scroll.1);
+        }
+        tab
+    }
+
+    /// Clamps `pos` to a line/column this tab's current document can
+    /// actually hold.
+    fn clamp_pos(&self, pos: (usize, usize)) -> (usize, usize) {
+        let Some(doc) = self.document() else {
+            return (0, 0);
+        };
+        let line = pos.0.min(doc.line_count().saturating_sub(1));
+        let col_limit = doc.line(line).map(|l| l.chars().count()).unwrap_or(0);
+        (line, pos.1.min(col_limit))
+    }
+
+    /// This tab's cursor position, for [`Scratchpad::snapshot`].
+    fn cursor(&self) -> (usize, usize) {
+        self.editor
+            .selections()
+            .map(|s| {
+                let head = s.primary().head;
+                (head.line, head.col)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    /// This tab's scroll position, for [`Scratchpad::snapshot`].
+    fn scroll(&self) -> (usize, usize) {
+        self.editor
+            .session()
+            .view(self.editor.view_id())
+            .map(|v| (v.scroll_top(), v.scroll_left()))
+            .unwrap_or((0, 0))
     }
 
     /// Whether this tab's document has unsaved edits, for the tab strip's
@@ -130,14 +201,62 @@ enum ScratchpadMsg {
 struct Scratchpad {
     tabs: Vec<Tab>,
     active: usize,
+    /// The id [`Tab::new`] gives the next tab opened, scratchpad- or
+    /// restore-created alike — never reused within one run, even across
+    /// closes, so a stale [`persistence::Store`] write racing a close
+    /// can't ever land on a freshly reused id.
+    next_id: u64,
+    /// Set once, from [`Self::from_restored`], when the saved index
+    /// couldn't be read — see [`RECOVERY_NOTICE`] and
+    /// [`persistence::Loaded::index_recovered`]'s doc.
+    recovery_notice: Option<&'static str>,
 }
 
 impl Scratchpad {
     fn new() -> Self {
         Self {
-            tabs: vec![Tab::new()],
+            tabs: vec![Tab::new(0)],
             active: 0,
+            next_id: 1,
+            recovery_notice: None,
         }
+    }
+
+    /// Rebuilds from [`persistence::Store::load`]'s result — falls back
+    /// to [`Self::new`]'s single empty tab if `loaded` found nothing to
+    /// restore (a brand new data directory).
+    fn from_restored(loaded: Loaded) -> Self {
+        if loaded.tabs.is_empty() {
+            return Self::new();
+        }
+        let tabs: Vec<Tab> = loaded.tabs.into_iter().map(Tab::from_restored).collect();
+        let active = loaded.active.min(tabs.len() - 1);
+        Self {
+            tabs,
+            active,
+            next_id: loaded.next_id,
+            recovery_notice: loaded.index_recovered.then_some(RECOVERY_NOTICE),
+        }
+    }
+
+    /// A snapshot of every tab's persisted state, in tab order, for
+    /// [`persistence::Store::save`] — along with the active tab and the
+    /// next id to hand out, so a restore after this snapshot picks up
+    /// exactly where this run left off.
+    fn snapshot(&self) -> (Vec<PendingTab>, usize, u64) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| PendingTab {
+                id: tab.id,
+                text: tab.editor.text(),
+                encoding: tab.encoding,
+                line_endings: tab.line_endings.clone(),
+                cursor: tab.cursor(),
+                scroll: tab.scroll(),
+            })
+            .collect();
+        (tabs, self.active, self.next_id)
     }
 
     fn active_tab(&self) -> &Tab {
@@ -152,7 +271,9 @@ impl Scratchpad {
     /// and makes it active. It starts empty — Notepad never carries the
     /// previous tab's text into a new one.
     fn open_tab(&mut self) {
-        self.tabs.insert(self.active + 1, Tab::new());
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.insert(self.active + 1, Tab::new(id));
         self.active += 1;
     }
 
@@ -319,11 +440,14 @@ impl View for Scratchpad {
     type Msg = ScratchpadMsg;
 
     fn view(&self) -> Node<Self::Msg> {
-        column([
-            self.tab_bar_node(),
-            self.active_tab().editor.node(ScratchpadMsg::Editor),
-            self.status_bar_node(),
-        ])
+        let mut rows = Vec::with_capacity(4);
+        if let Some(notice) = self.recovery_notice {
+            rows.push(text(notice));
+        }
+        rows.push(self.tab_bar_node());
+        rows.push(self.active_tab().editor.node(ScratchpadMsg::Editor));
+        rows.push(self.status_bar_node());
+        column(rows)
     }
 
     fn update(&mut self, msg: Self::Msg) -> Command {
@@ -363,6 +487,14 @@ impl View for Scratchpad {
 /// which is ready to type into as soon as it opens.
 pub struct QuadpadApp {
     run: Run<Scratchpad>,
+    /// `None` for [`Self::new`] — no persistence at all, which is also
+    /// what keeps every pre-existing black-box test free of filesystem
+    /// side effects, since they all build a `QuadpadApp` this way.
+    /// `Some` for [`Self::with_persistence`].
+    store: Option<Store>,
+    /// Tracks whether anything has changed since the last save, and how
+    /// long to wait before the next one — see [`Self::tick`].
+    debounce: DebounceGate,
 }
 
 impl Default for QuadpadApp {
@@ -372,10 +504,51 @@ impl Default for QuadpadApp {
 }
 
 impl QuadpadApp {
+    /// No persistence: every tab lives only as long as this process
+    /// does. Platform binaries use [`Self::with_persistence`] instead;
+    /// this constructor stays the default for anything that doesn't
+    /// want a data directory touched at all — every test in this crate
+    /// included.
     pub fn new() -> Self {
         Self {
             run: Run::new(Scratchpad::new()),
+            store: None,
+            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE),
         }
+    }
+
+    /// Restores every tab [`persistence::Store::load`] finds under
+    /// `data_dir` (a fresh, empty scratchpad if there's nothing to
+    /// restore), and from then on saves shortly after each edit — see
+    /// [`Self::tick`] and [`persistence`]'s module doc for the on-disk
+    /// layout and its atomic-write guarantee.
+    ///
+    /// `data_dir` is resolved by the caller, not here —
+    /// `quadpad-core` stays backend-neutral (no `quadraui` backend
+    /// feature enabled in its own `Cargo.toml`), so it can't call
+    /// `quadraui::paths::resolve` itself; a platform binary, which
+    /// already depends on a concrete backend feature, resolves
+    /// `AppPathKind::UserData` and hands the result here. A test hands
+    /// in a temporary directory instead.
+    pub fn with_persistence(data_dir: impl Into<PathBuf>) -> Self {
+        let store = Store::new(data_dir.into());
+        let scratchpad = Scratchpad::from_restored(store.load());
+        Self {
+            run: Run::new(scratchpad),
+            store: Some(store),
+            debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE),
+        }
+    }
+
+    /// Writes the current state now, regardless of the debounce
+    /// deadline — [`Self::drop`] calls this so closing the window or
+    /// quitting never discards whatever hasn't been auto-saved yet, and
+    /// [`Self::tick`] calls it once the deadline has actually passed.
+    fn flush(&mut self) {
+        let Some(store) = &self.store else { return };
+        let (tabs, active, next_id) = self.run.snapshot();
+        store.save(&tabs, active, next_id);
+        self.debounce.clear();
     }
 }
 
@@ -396,7 +569,31 @@ impl AppLogic for QuadpadApp {
         if restore_focus {
             backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
         }
+        if self.store.is_some() {
+            self.debounce.mark_dirty(Instant::now());
+        }
         reaction
+    }
+
+    /// Writes the debounced save once `SAVE_DEBOUNCE` has elapsed since
+    /// the last edit, and otherwise asks to be woken right when it will
+    /// have — so a save happens promptly after the user stops typing
+    /// rather than waiting on a backend's own idle-poll cadence (up to
+    /// 250ms longer per [`AppLogic::tick`]'s own doc table).
+    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        let reaction = AppLogic::tick(&mut self.run, backend);
+        if self.store.is_none() {
+            return reaction;
+        }
+        let now = Instant::now();
+        if self.debounce.should_flush(now) {
+            self.flush();
+            return reaction;
+        }
+        match self.debounce.remaining(now) {
+            Some(remaining) => reaction.merge(Reaction::RedrawAfter(remaining)),
+            None => reaction,
+        }
     }
 
     fn frame_tree(&self, area: Self::AreaId) -> FrameTree {
@@ -405,6 +602,16 @@ impl AppLogic for QuadpadApp {
 
     fn extra_tab_stops(&self, area: Self::AreaId) -> Vec<(WidgetId, Rect)> {
         AppLogic::extra_tab_stops(&self.run, area)
+    }
+}
+
+impl Drop for QuadpadApp {
+    /// Closing the window or quitting never discards an edit still
+    /// waiting out the debounce window — see [`Self::flush`].
+    fn drop(&mut self) {
+        if self.debounce.is_dirty() {
+            self.flush();
+        }
     }
 }
 

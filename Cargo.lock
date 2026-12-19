@@ -2424,6 +2424,10 @@ version = "0.0.1"
 dependencies = [
  "quadraui",
  "quadraui-editor",
+ "quadraui-text",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

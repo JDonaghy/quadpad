@@ -1,0 +1,519 @@
+//! Saves every scratchpad tab to its own file shortly after each edit,
+//! and restores them on the next launch.
+//!
+//! On disk, under one directory (`Store::new`'s `dir`):
+//! - `buffers/<id>.txt` — one tab's text, verbatim.
+//! - `index.json` — `format_version`, the active tab, and per-tab
+//!   metadata (cursor, scroll, encoding, line endings) in tab order.
+//!
+//! Both are written atomically: a temp file next to the final name, then
+//! a rename, so a write interrupted mid-way never leaves a half-written
+//! file at the name a later read trusts. If `index.json` is missing or
+//! unreadable, [`Store::load`] falls back to recovering every buffer
+//! file it can still find under `buffers/` — layout (order, active tab,
+//! cursor, scroll) is lost, but no buffer's text is.
+//!
+//! No `quadraui` types reach this module — same "no UI" rule
+//! [`crate::encoding`]'s own module doc states, so both stay testable
+//! with no display.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::encoding::{Encoding, LineEnding, LineEndings};
+
+/// Bumped whenever [`PersistedIndex`]'s shape changes in a way an older
+/// [`Store::load`] can't read. A version mismatch is handled exactly
+/// like a corrupt index: [`Store::load`] falls back to recovering
+/// whatever buffer files it can find.
+const FORMAT_VERSION: u32 = 1;
+
+const INDEX_FILE: &str = "index.json";
+const BUFFERS_DIR: &str = "buffers";
+
+/// How long after the *last* edit [`crate::app::QuadpadApp::tick`] waits
+/// before writing — see [`DebounceGate`].
+pub(crate) const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// One tab to persist, owned rather than borrowed: [`Store::save`] is
+/// called from a debounced tick, well after the moment the data was
+/// read off the live `Tab`, so there is nothing left to borrow from by
+/// then.
+pub(crate) struct PendingTab {
+    pub id: u64,
+    pub text: String,
+    pub encoding: Encoding,
+    pub line_endings: LineEndings,
+    pub cursor: (usize, usize),
+    pub scroll: (usize, usize),
+}
+
+/// One tab [`Store::load`] restored.
+pub(crate) struct RestoredTab {
+    pub id: u64,
+    pub text: String,
+    pub encoding: Encoding,
+    pub line_endings: LineEndings,
+    pub cursor: (usize, usize),
+    pub scroll: (usize, usize),
+}
+
+/// What [`Store::load`] found on disk.
+pub(crate) struct Loaded {
+    /// Empty on a brand new data directory — the caller falls back to
+    /// its own default (one empty tab) in that case.
+    pub tabs: Vec<RestoredTab>,
+    pub active: usize,
+    /// The next id [`crate::app::Scratchpad`] should hand out, so a
+    /// freshly opened tab never collides with a restored one.
+    pub next_id: u64,
+    /// `index.json` was missing or unreadable, so every tab above came
+    /// from scanning `buffers/` directly rather than the index: order,
+    /// active tab, cursor and scroll are all defaults, not what was
+    /// last seen. A host shows this so the user knows why their layout
+    /// reset even though their text didn't. Always `false` when `tabs`
+    /// is empty — there is nothing to tell the user about on a data
+    /// directory that was never written to.
+    pub index_recovered: bool,
+}
+
+/// Persists tabs under `dir` and restores them — see the module doc for
+/// the on-disk layout.
+pub(crate) struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.dir.join(INDEX_FILE)
+    }
+
+    fn buffers_dir(&self) -> PathBuf {
+        self.dir.join(BUFFERS_DIR)
+    }
+
+    fn buffer_path(&self, id: u64) -> PathBuf {
+        self.buffers_dir().join(format!("{id}.txt"))
+    }
+
+    /// Writes every tab in `tabs`, the active index and the next id to
+    /// hand out — see the module doc for the layout and atomicity
+    /// guarantee. Best-effort: an I/O failure partway through (disk
+    /// full, permissions) is swallowed rather than panicking a running
+    /// editor over a persistence hiccup — the next successful save
+    /// still catches up, and nothing in this call corrupts what was
+    /// there before it (every write lands via a rename, never in place).
+    pub fn save(&self, tabs: &[PendingTab], active: usize, next_id: u64) {
+        let _ = self.try_save(tabs, active, next_id);
+    }
+
+    fn try_save(&self, tabs: &[PendingTab], active: usize, next_id: u64) -> io::Result<()> {
+        fs::create_dir_all(self.buffers_dir())?;
+        let mut persisted = Vec::with_capacity(tabs.len());
+        let mut keep_ids = HashSet::with_capacity(tabs.len());
+        for tab in tabs {
+            write_atomic(&self.buffer_path(tab.id), tab.text.as_bytes())?;
+            keep_ids.insert(tab.id);
+            persisted.push(PersistedTab::from_pending(tab));
+        }
+        prune_orphan_buffers(&self.buffers_dir(), &keep_ids);
+        let index = PersistedIndex {
+            format_version: FORMAT_VERSION,
+            active,
+            next_id,
+            tabs: persisted,
+        };
+        let json = serde_json::to_vec_pretty(&index).map_err(io::Error::other)?;
+        write_atomic(&self.index_path(), &json)
+    }
+
+    /// Reads back whatever [`Self::save`] last wrote. See [`Loaded`]'s
+    /// doc for the corrupt/missing-index recovery path.
+    pub fn load(&self) -> Loaded {
+        match fs::read(self.index_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedIndex>(&bytes).ok())
+        {
+            Some(index) if index.format_version == FORMAT_VERSION => self.load_from_index(index),
+            _ => self.recover_from_buffers(),
+        }
+    }
+
+    fn load_from_index(&self, index: PersistedIndex) -> Loaded {
+        let mut tabs = Vec::with_capacity(index.tabs.len());
+        for tab in index.tabs {
+            if let Ok(text) = fs::read_to_string(self.buffer_path(tab.id)) {
+                tabs.push(tab.into_restored(text));
+            }
+            // A tab whose buffer file went missing (but the index still
+            // names it) is dropped rather than restored with empty
+            // text, which would silently discard a real edit instead of
+            // just losing the one tab it belonged to.
+        }
+        let active = index.active.min(tabs.len().saturating_sub(1));
+        let next_id = next_id_after(&tabs, index.next_id);
+        Loaded {
+            tabs,
+            active,
+            next_id,
+            index_recovered: false,
+        }
+    }
+
+    /// `index.json` is missing, unreadable or from a format this build
+    /// doesn't know: recover every buffer file still under `buffers/`,
+    /// in id order, with no layout to restore.
+    fn recover_from_buffers(&self) -> Loaded {
+        let mut ids: Vec<u64> = fs::read_dir(self.buffers_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| buffer_id_from_path(&entry.path()))
+            .collect();
+        ids.sort_unstable();
+
+        let tabs: Vec<RestoredTab> = ids
+            .into_iter()
+            .filter_map(|id| {
+                fs::read_to_string(self.buffer_path(id))
+                    .ok()
+                    .map(|text| RestoredTab {
+                        id,
+                        text,
+                        encoding: Encoding::Utf8,
+                        line_endings: LineEndings::new_for_platform(),
+                        cursor: (0, 0),
+                        scroll: (0, 0),
+                    })
+            })
+            .collect();
+
+        let next_id = next_id_after(&tabs, 0);
+        let index_recovered = !tabs.is_empty();
+        Loaded {
+            tabs,
+            active: 0,
+            next_id,
+            index_recovered,
+        }
+    }
+}
+
+/// The id to hand out next: whichever of `declared` (the index's own
+/// `next_id`, `0` when there was no index) or one past every restored
+/// tab's id is larger — covers an index that under-counted (shouldn't
+/// happen from this module's own `save`, but a hand-edited or
+/// older-format file might) as well as the no-index recovery path.
+fn next_id_after(tabs: &[RestoredTab], declared: u64) -> u64 {
+    let highest = tabs.iter().map(|t| t.id + 1).max().unwrap_or(0);
+    declared.max(highest)
+}
+
+/// The numeric id a buffer file's name encodes (`"<id>.txt"`), or `None`
+/// for anything else found in `buffers/` — a leftover atomic-write temp
+/// file (`.N.txt.tmp`) included, since its stem after stripping `.tmp`
+/// still carries the leading dot.
+fn buffer_id_from_path(path: &Path) -> Option<u64> {
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+/// Deletes every file directly under `dir` whose name isn't `<id>.txt`
+/// for an id in `keep` — a closed tab's old buffer file, or a crashed
+/// write's leftover temp file (see [`buffer_id_from_path`]'s doc).
+fn prune_orphan_buffers(dir: &Path, keep: &HashSet<u64>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let keep_this = buffer_id_from_path(&path).is_some_and(|id| keep.contains(&id));
+        if !keep_this {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// How long [`DebounceGate::should_flush`] waits, since
+/// [`DebounceGate::mark_dirty`] was last called, before signalling a
+/// save is due — reset on every [`DebounceGate::mark_dirty`] call, so a
+/// burst of edits writes once after the burst settles rather than once
+/// per edit.
+pub(crate) struct DebounceGate {
+    delay: Duration,
+    dirty_since: Option<Instant>,
+}
+
+impl DebounceGate {
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            dirty_since: None,
+        }
+    }
+
+    /// Marks state as changed as of `now`, pushing the save deadline out
+    /// by `delay` from here.
+    pub fn mark_dirty(&mut self, now: Instant) {
+        self.dirty_since = Some(now);
+    }
+
+    /// Whether anything has changed since the last [`Self::clear`].
+    pub fn is_dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    /// Whether `delay` has elapsed since the last [`Self::mark_dirty`].
+    pub fn should_flush(&self, now: Instant) -> bool {
+        self.dirty_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.delay)
+    }
+
+    /// How much longer until [`Self::should_flush`] would answer `true`,
+    /// or `None` if nothing is dirty at all — for scheduling a wake-up
+    /// (`Reaction::RedrawAfter`) exactly when the save is due, instead
+    /// of relying on a backend's own idle-poll cadence.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.dirty_since.map(|since| {
+            self.delay
+                .saturating_sub(now.saturating_duration_since(since))
+        })
+    }
+
+    /// Marks state as saved — the save that just ran captured everything
+    /// dirty as of when it read the state.
+    pub fn clear(&mut self) {
+        self.dirty_since = None;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedIndex {
+    format_version: u32,
+    active: usize,
+    next_id: u64,
+    tabs: Vec<PersistedTab>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedTab {
+    id: u64,
+    encoding: String,
+    line_ending_default: String,
+    line_ending_observed: Vec<String>,
+    cursor_line: usize,
+    cursor_col: usize,
+    scroll_top: usize,
+    scroll_left: usize,
+}
+
+impl PersistedTab {
+    fn from_pending(tab: &PendingTab) -> Self {
+        Self {
+            id: tab.id,
+            encoding: encoding_tag(tab.encoding).to_string(),
+            line_ending_default: ending_tag(tab.line_endings.default_ending()).to_string(),
+            line_ending_observed: tab
+                .line_endings
+                .observed()
+                .iter()
+                .map(|e| ending_tag(*e).to_string())
+                .collect(),
+            cursor_line: tab.cursor.0,
+            cursor_col: tab.cursor.1,
+            scroll_top: tab.scroll.0,
+            scroll_left: tab.scroll.1,
+        }
+    }
+
+    fn into_restored(self, text: String) -> RestoredTab {
+        let default = ending_from_tag(&self.line_ending_default);
+        let observed = self
+            .line_ending_observed
+            .iter()
+            .map(|tag| ending_from_tag(tag))
+            .collect();
+        RestoredTab {
+            id: self.id,
+            text,
+            encoding: encoding_from_tag(&self.encoding),
+            line_endings: LineEndings::from_parts(default, observed),
+            cursor: (self.cursor_line, self.cursor_col),
+            scroll: (self.scroll_top, self.scroll_left),
+        }
+    }
+}
+
+fn encoding_tag(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Utf8 => "utf8",
+        Encoding::Utf8Bom => "utf8-bom",
+        Encoding::Utf16Le => "utf16-le",
+        Encoding::Utf16Be => "utf16-be",
+    }
+}
+
+fn encoding_from_tag(tag: &str) -> Encoding {
+    match tag {
+        "utf8-bom" => Encoding::Utf8Bom,
+        "utf16-le" => Encoding::Utf16Le,
+        "utf16-be" => Encoding::Utf16Be,
+        _ => Encoding::Utf8,
+    }
+}
+
+fn ending_tag(ending: LineEnding) -> &'static str {
+    match ending {
+        LineEnding::Crlf => "crlf",
+        LineEnding::Lf => "lf",
+        LineEnding::Cr => "cr",
+    }
+}
+
+fn ending_from_tag(tag: &str) -> LineEnding {
+    match tag {
+        "crlf" => LineEnding::Crlf,
+        "cr" => LineEnding::Cr,
+        _ => LineEnding::Lf,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(id: u64, text: &str) -> PendingTab {
+        PendingTab {
+            id,
+            text: text.to_string(),
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings::new_for_platform(),
+            cursor: (1, 2),
+            scroll: (3, 4),
+        }
+    }
+
+    #[test]
+    fn save_then_load_round_trips_text_order_and_active_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "first"), pending(1, "second")], 1, 2);
+
+        let loaded = store.load();
+        assert!(!loaded.index_recovered);
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.next_id, 2);
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.tabs[0].text, "first");
+        assert_eq!(loaded.tabs[1].text, "second");
+        assert_eq!(loaded.tabs[0].cursor, (1, 2));
+        assert_eq!(loaded.tabs[0].scroll, (3, 4));
+    }
+
+    #[test]
+    fn loading_a_directory_that_was_never_saved_to_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = Store::new(dir.path()).load();
+        assert!(loaded.tabs.is_empty());
+        assert!(
+            !loaded.index_recovered,
+            "nothing to recover, nothing to report"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_index_still_recovers_every_buffers_text_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "alpha"), pending(1, "beta")], 1, 2);
+
+        fs::write(dir.path().join(INDEX_FILE), b"not json at all").unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.index_recovered);
+        let texts: Vec<&str> = loaded.tabs.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["alpha", "beta"]);
+        // Layout is gone, not carried over from the corrupted index.
+        assert_eq!(loaded.active, 0);
+        assert_eq!(loaded.tabs[0].cursor, (0, 0));
+    }
+
+    #[test]
+    fn a_missing_index_with_surviving_buffer_files_still_recovers_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "only one")], 0, 1);
+        fs::remove_file(dir.path().join(INDEX_FILE)).unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.index_recovered);
+        assert_eq!(loaded.tabs.len(), 1);
+        assert_eq!(loaded.tabs[0].text, "only one");
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "hello")], 0, 1);
+
+        let names: Vec<String> = fs::read_dir(dir.path().join(BUFFERS_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["0.txt"]);
+        assert!(dir.path().join(INDEX_FILE).is_file());
+    }
+
+    #[test]
+    fn a_closed_tab_buffer_file_is_pruned_on_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "first"), pending(1, "second")], 0, 2);
+        store.save(&[pending(1, "second")], 0, 2);
+
+        let names: Vec<String> = fs::read_dir(dir.path().join(BUFFERS_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["1.txt"]);
+    }
+
+    #[test]
+    fn debounce_gate_flushes_only_once_the_delay_has_elapsed_since_the_last_edit() {
+        let base = Instant::now();
+        let mut gate = DebounceGate::new(Duration::from_millis(500));
+        assert!(!gate.is_dirty());
+
+        gate.mark_dirty(base);
+        assert!(!gate.should_flush(base + Duration::from_millis(100)));
+        assert!(gate.should_flush(base + Duration::from_millis(500)));
+
+        // A later edit pushes the deadline out again.
+        gate.mark_dirty(base + Duration::from_millis(100));
+        assert!(!gate.should_flush(base + Duration::from_millis(500)));
+        assert!(gate.should_flush(base + Duration::from_millis(600)));
+
+        gate.clear();
+        assert!(!gate.is_dirty());
+        assert!(!gate.should_flush(base + Duration::from_millis(999_999)));
+    }
+}
