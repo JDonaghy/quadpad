@@ -360,3 +360,117 @@ fn replace_all_after_switching_tabs_leaves_the_other_tab_alone_on_tui_and_gtk() 
         "GTK: the other tab's query-less document must not get replaced at all"
     );
 }
+
+/// Searching moves the cursor onto the match (the status bar's
+/// `Ln N, Col M` lands on the match's end); Shift+F3 steps backwards
+/// and wraps from the first match to the last; F3 still steps with the
+/// overlay closed, without reopening it.
+fn find_moves_cursor_and_steps_both_ways<D: ConformanceDriver + DriverInput>(
+    d: &mut D,
+) -> [bool; 6] {
+    d.type_text("foo bar foo baz foo");
+    ctrl_f(d);
+    d.type_text("foo");
+    let on_first = d.screen_has("1 of 3") && d.screen_has("Col 4 ");
+    f3(d, false);
+    let back_wrapped = d.screen_has("3 of 3") && d.screen_has("Col 20 ");
+    f3(d, false);
+    let back_again = d.screen_has("2 of 3") && d.screen_has("Col 12 ");
+    ConformanceDriver::press_named(d, NamedKey::Escape);
+    let closed = !d.screen_has("of 3");
+    f3(d, true);
+    let closed_step = d.screen_has("Col 20 ");
+    let still_closed = !d.screen_has("of 3");
+    [
+        on_first,
+        back_wrapped,
+        back_again,
+        closed,
+        closed_step,
+        still_closed,
+    ]
+}
+
+fn check_find_moves_cursor_and_steps_both_ways(backend: &str, r: [bool; 6]) {
+    let [
+        on_first,
+        back_wrapped,
+        back_again,
+        closed,
+        closed_step,
+        still_closed,
+    ] = r;
+    assert!(
+        on_first,
+        "{backend}: search should land on the first match and move the cursor to Col 4"
+    );
+    assert!(
+        back_wrapped,
+        "{backend}: Shift+F3 from the first match should wrap to the last (Col 20)"
+    );
+    assert!(
+        back_again,
+        "{backend}: Shift+F3 should step back to the middle match (Col 12)"
+    );
+    assert!(closed, "{backend}: Escape should close the find overlay");
+    assert!(
+        closed_step,
+        "{backend}: F3 with the overlay closed should still advance to the next match (Col 20)"
+    );
+    assert!(
+        still_closed,
+        "{backend}: F3 with a previous query should not reopen the overlay"
+    );
+}
+
+#[test]
+fn find_moves_cursor_and_steps_both_ways_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    check_find_moves_cursor_and_steps_both_ways(
+        "TUI",
+        find_moves_cursor_and_steps_both_ways(&mut tui),
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    check_find_moves_cursor_and_steps_both_ways(
+        "GTK",
+        find_moves_cursor_and_steps_both_ways(&mut gtk),
+    );
+}
+
+/// A query with no match in the document says so, and F3 on it leaves
+/// the cursor where it was.
+fn no_match_says_no_results<D: ConformanceDriver + DriverInput>(d: &mut D) -> (bool, bool) {
+    d.type_text("foo bar");
+    ctrl_f(d);
+    d.type_text("zzz");
+    let no_results = d.screen_has("No results");
+    f3(d, true);
+    let cursor_unmoved = d.screen_has("No results") && d.screen_has("Col 8 ");
+    (no_results, cursor_unmoved)
+}
+
+#[test]
+fn no_match_says_no_results_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (no_results, unmoved) = no_match_says_no_results(&mut tui);
+    assert!(
+        no_results,
+        "TUI: a query with no match should show 'No results'"
+    );
+    assert!(
+        unmoved,
+        "TUI: F3 with no match should leave the cursor alone"
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (no_results, unmoved) = no_match_says_no_results(&mut gtk);
+    assert!(
+        no_results,
+        "GTK: a query with no match should show 'No results'"
+    );
+    assert!(
+        unmoved,
+        "GTK: F3 with no match should leave the cursor alone"
+    );
+}
