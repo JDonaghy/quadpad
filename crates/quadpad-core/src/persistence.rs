@@ -3,8 +3,10 @@
 //!
 //! On disk, under one directory (`Store::new`'s `dir`):
 //! - `buffers/<id>.txt` — one tab's text, verbatim.
-//! - `index.json` — `format_version`, the active tab, and per-tab
-//!   metadata (cursor, scroll, encoding, line endings) in tab order.
+//! - `index.json` — `format_version`, the active tab, per-tab metadata
+//!   (cursor, scroll, encoding, line endings) in tab order, and — once a
+//!   split has happened — the [`crate::layout::PaneLayout`] naming
+//!   every pane's tree position, tab list and active tab.
 //!
 //! Both are written atomically: a temp file next to the final name, then
 //! a rename, so a write interrupted mid-way never leaves a half-written
@@ -26,12 +28,19 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Encoding, LineEnding, LineEndings};
+use crate::layout::PaneLayout;
 
 /// Bumped whenever [`PersistedIndex`]'s shape changes in a way an older
 /// [`Store::load`] can't read. A version mismatch is handled exactly
 /// like a corrupt index: [`Store::load`] falls back to recovering
 /// whatever buffer files it can find.
-const FORMAT_VERSION: u32 = 1;
+///
+/// Bumped to `2` for [`PersistedIndex::layout`]'s introduction: an
+/// index written before that field existed has no layout to recover
+/// anyway (no split could have happened without this type), so there
+/// is nothing lost by treating it like any other unreadable version —
+/// every buffer's text still recovers, same as always.
+const FORMAT_VERSION: u32 = 2;
 
 const INDEX_FILE: &str = "index.json";
 const BUFFERS_DIR: &str = "buffers";
@@ -108,6 +117,16 @@ pub(crate) struct Loaded {
     /// is empty — there is nothing to tell the user about on a data
     /// directory that was never written to.
     pub index_recovered: bool,
+    /// The saved pane tree, if the index named one — `None` when no
+    /// split had happened as of the last save, or when `index_recovered`
+    /// is `true` (nothing to recover a layout from in that case either).
+    ///
+    /// `#[allow(dead_code)]`: nothing reads this outside this module's
+    /// own tests yet — `QuadpadApp`/`Scratchpad` don't construct a
+    /// `PaneLayout` to save in the first place. A sibling slice wires
+    /// split editor groups up to both ends of this field.
+    #[allow(dead_code)]
+    pub layout: Option<PaneLayout>,
 }
 
 /// Persists tabs under `dir` and restores them — see the module doc for
@@ -141,10 +160,30 @@ impl Store {
     /// still catches up, and nothing in this call corrupts what was
     /// there before it (every write lands via a rename, never in place).
     pub fn save(&self, tabs: &[PendingTab], active: usize, next_id: u64) {
-        let _ = self.try_save(tabs, active, next_id);
+        self.save_with_layout(tabs, active, next_id, None);
     }
 
-    fn try_save(&self, tabs: &[PendingTab], active: usize, next_id: u64) -> io::Result<()> {
+    /// Same as [`Self::save`], but also persists `layout` — every
+    /// pane's tree position, tab list and active tab — alongside the
+    /// tab index, so [`Store::load`] can restore split editor groups,
+    /// not just the tabs themselves.
+    pub fn save_with_layout(
+        &self,
+        tabs: &[PendingTab],
+        active: usize,
+        next_id: u64,
+        layout: Option<&PaneLayout>,
+    ) {
+        let _ = self.try_save(tabs, active, next_id, layout);
+    }
+
+    fn try_save(
+        &self,
+        tabs: &[PendingTab],
+        active: usize,
+        next_id: u64,
+        layout: Option<&PaneLayout>,
+    ) -> io::Result<()> {
         fs::create_dir_all(self.buffers_dir())?;
         let mut persisted = Vec::with_capacity(tabs.len());
         let mut keep_ids = HashSet::with_capacity(tabs.len());
@@ -159,6 +198,7 @@ impl Store {
             active,
             next_id,
             tabs: persisted,
+            layout: layout.cloned(),
         };
         let json = serde_json::to_vec_pretty(&index).map_err(io::Error::other)?;
         write_atomic(&self.index_path(), &json)
@@ -196,6 +236,7 @@ impl Store {
             active,
             next_id,
             index_recovered: false,
+            layout: index.layout,
         }
     }
 
@@ -243,6 +284,7 @@ impl Store {
             active: 0,
             next_id,
             index_recovered,
+            layout: None,
         }
     }
 }
@@ -417,6 +459,12 @@ struct PersistedIndex {
     active: usize,
     next_id: u64,
     tabs: Vec<PersistedTab>,
+    /// `None` until the first split happens — [`PaneLayout`] itself
+    /// derives `Serialize`/`Deserialize` directly, so this field is
+    /// saved and restored verbatim with no separate `Persisted*` shadow
+    /// type to keep in sync with it.
+    #[serde(default)]
+    layout: Option<PaneLayout>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -775,5 +823,60 @@ mod tests {
         let restart = base + Duration::from_secs(10);
         gate.mark_dirty(restart);
         assert!(!gate.should_flush(restart + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn save_with_layout_then_load_round_trips_the_pane_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut layout = PaneLayout::new(vec![0, 1], 0);
+        let root = layout.panes()[0].id;
+        layout
+            .split_pane(root, 1, crate::layout::SplitDirection::Horizontal, false)
+            .unwrap();
+
+        store.save_with_layout(
+            &[pending(0, "left"), pending(1, "right")],
+            0,
+            2,
+            Some(&layout),
+        );
+
+        let loaded = store.load();
+        assert_eq!(
+            loaded.layout.as_ref(),
+            Some(&layout),
+            "the saved pane tree, tab lists and active tabs must round-trip exactly"
+        );
+    }
+
+    #[test]
+    fn save_with_no_layout_round_trips_as_no_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save(&[pending(0, "only tab")], 0, 1);
+
+        let loaded = store.load();
+        assert_eq!(
+            loaded.layout, None,
+            "plain save() never names a layout, so there is none to restore"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_index_recovers_buffers_with_no_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let layout = PaneLayout::new(vec![0], 0);
+        store.save_with_layout(&[pending(0, "alpha")], 0, 1, Some(&layout));
+
+        fs::write(dir.path().join(INDEX_FILE), b"not json at all").unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.index_recovered);
+        assert_eq!(
+            loaded.layout, None,
+            "a layout can't be recovered from buffer files alone"
+        );
     }
 }

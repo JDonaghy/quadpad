@@ -6,6 +6,7 @@
 mod app;
 mod encoding;
 mod find;
+mod layout;
 mod persistence;
 mod settings;
 

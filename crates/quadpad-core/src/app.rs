@@ -2450,6 +2450,7 @@ mod tests {
                 active: 0,
                 next_id: 1,
                 index_recovered: false,
+                layout: None,
             },
             KeymapSetting::Vscode,
         );
