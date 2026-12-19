@@ -102,7 +102,10 @@ struct Tab {
     /// [`Self::from_restored`] (see [`persistence::RestoredTab::missing`]'s
     /// doc for when), and cleared the next time this tab saves
     /// successfully (see [`Self::mark_saved`]), which writes the file
-    /// back into existence at that same path.
+    /// back into existence at that same path. Never re-checked against
+    /// the filesystem in between: a file that comes back on its own
+    /// (a remounted drive, say) still shows `(missing)` until the next
+    /// save, not the moment it reappears.
     missing: bool,
     /// The document's own undo-tree position (see
     /// [`quadraui_editor::Document::undo_tree_current_id`]) as of the
