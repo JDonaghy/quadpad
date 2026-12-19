@@ -7,6 +7,7 @@ mod app;
 mod encoding;
 mod find;
 mod persistence;
+mod settings;
 
 pub use app::{QuadpadApp, TAB_BAR_ID};
 pub use encoding::{
