@@ -237,7 +237,7 @@ fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
 /// same observable effect "refuses to close" had before this prompt
 /// existed.
 #[test]
-fn restart_restores_the_modified_marker_so_ctrl_w_still_refuses_to_close() {
+fn restart_restores_the_modified_marker_so_ctrl_w_still_prompts() {
     let data_dir = tempfile::tempdir().expect("persistence data dir");
     let file_dir = cwd_tempdir();
     let filename = "quadpad_issue8_restart_modified_target.txt";

@@ -695,18 +695,32 @@ impl Scratchpad {
     /// [`Self::close_tab`], but closes a modified tab too — for after
     /// [`QuadpadApp::request_close_tab`]'s save prompt has already
     /// resolved (Don't Save discards the edit outright; Save calls this
-    /// only once the write itself succeeded). The last-remaining-tab
-    /// refusal still applies: quadpad always keeps at least one tab open.
+    /// only once the write itself succeeded). Unlike [`Self::close_tab`],
+    /// this never refuses the last remaining tab: closing it would leave
+    /// zero tabs open, so it is replaced in place with a fresh, empty
+    /// Untitled tab instead, which still discards the old text (and, on
+    /// `Save`, leaves the just-written file's tab gone too) without ever
+    /// going tabless.
     fn force_close_tab(&mut self, index: usize) -> bool {
         self.close_tab_inner(index, true)
     }
 
     /// [`Self::close_tab`]/[`Self::force_close_tab`]'s shared body —
     /// `force` skips the modified check the plain, prompt-free close
-    /// still enforces.
+    /// still enforces, and also lets the last remaining tab be replaced
+    /// by a fresh one in place rather than refused outright.
     fn close_tab_inner(&mut self, index: usize, force: bool) -> bool {
-        if index >= self.tabs.len() || self.tabs.len() <= 1 {
+        if index >= self.tabs.len() {
             return false;
+        }
+        if self.tabs.len() <= 1 {
+            if !force {
+                return false;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.tabs[index] = Tab::new(id);
+            return true;
         }
         if !force && self.tabs[index].is_modified() {
             return false;
@@ -1542,22 +1556,31 @@ impl QuadpadApp {
     /// Activates `index` before prompting, so the prompt's `tab_name`
     /// and — on `Save` — [`Self::save_active`]'s own target are both
     /// this tab, not whatever was active before the close was requested.
-    /// `Cancel` leaves the tab (and the active tab) exactly as they
-    /// were; `Don't Save` discards the edit via [`Scratchpad::force_close_tab`]
-    /// — permanently, since nothing but a save ever wrote it anywhere
-    /// durable; `Save` only closes once [`Self::save_active`] reports the
-    /// write actually landed, so a failed write or a cancelled Save As
-    /// (an unnamed scratchpad with nowhere else to go) leaves the tab
-    /// open rather than discarding it on a save that never happened.
+    /// `Cancel` restores whichever tab was active beforehand (so clicking
+    /// × on an inactive modified tab and cancelling doesn't leave that
+    /// tab active) and otherwise leaves everything exactly as it was;
+    /// `Don't Save` discards the edit — permanently, since nothing but a
+    /// save ever wrote it anywhere durable — via
+    /// [`Scratchpad::force_close_tab`], which replaces the tab in place
+    /// with a fresh Untitled one rather than refusing when it's the only
+    /// tab left, so the discard always happens even from the default
+    /// one-tab state; `Save` only closes once [`Self::save_active`]
+    /// reports the write actually landed, so a failed write or a
+    /// cancelled Save As (an unnamed scratchpad with nowhere else to go)
+    /// leaves the tab open rather than discarding it on a save that
+    /// never happened.
     fn request_close_tab(&mut self, index: usize, backend: &mut dyn Backend) -> Reaction {
         if !self.run.tab_is_modified(index) {
             self.run.close_tab(index);
             return Reaction::Redraw;
         }
+        let previously_active = self.run.active;
         self.run.activate(index);
         let tab_name = self.run.active_tab().display_name();
         match self.confirm_close(backend, &tab_name) {
-            SaveChoice::Cancel => {}
+            SaveChoice::Cancel => {
+                self.run.activate(previously_active);
+            }
             SaveChoice::DontSave => {
                 self.run.force_close_tab(index);
             }
@@ -2106,6 +2129,32 @@ mod tests {
         let mut pad = Scratchpad::new();
         assert!(!pad.close_tab(0));
         assert_eq!(pad.tabs.len(), 1);
+    }
+
+    #[test]
+    fn force_close_tab_resets_the_last_remaining_tab_instead_of_refusing() {
+        let mut pad = Scratchpad::new();
+        let original_id = pad.tabs[0].id;
+        pad.active_tab_mut()
+            .editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert!(pad.active_tab().is_modified());
+
+        assert!(
+            pad.force_close_tab(0),
+            "the only tab must still report as closed"
+        );
+        assert_eq!(pad.tabs.len(), 1, "quadpad always keeps one tab open");
+        assert_eq!(pad.active, 0);
+        assert!(
+            !pad.active_tab().is_modified(),
+            "the reset tab must be a fresh, unmodified one"
+        );
+        assert_eq!(pad.active_tab().editor.text(), "");
+        assert_ne!(
+            pad.tabs[0].id, original_id,
+            "the reset tab must be a genuinely new tab, not the old one left in place"
+        );
     }
 
     #[test]

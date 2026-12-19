@@ -277,3 +277,132 @@ fn clicking_a_modified_tabs_close_button_shows_the_same_prompt() {
     );
     assert_eq!(tui.inventory().count("Untitled"), 1);
 }
+
+/// Don't Save on the *only* open tab — the normal state right after
+/// launch — can't remove the tab outright (quadpad always keeps at
+/// least one open), so it must reset it to a fresh, empty Untitled tab
+/// instead. Either way the discarded text must be gone, including after
+/// a restart, the same as [`dont_save_closes_the_tab_and_the_text_is_gone_after_a_restart`].
+#[test]
+fn dont_save_on_the_only_tab_resets_it_and_the_text_is_gone_after_a_restart() {
+    let data_dir = tempfile::tempdir().expect("persistence data dir");
+
+    {
+        let mut tui = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+        tui.type_text("discard me too");
+        assert!(
+            tui.screen_has("●"),
+            "sanity: the only tab should be modified"
+        );
+
+        tui.queue_dialog_events(choose_dont_save());
+        tui.ctrl_char('w');
+
+        assert!(
+            !tui.screen_has("discard me too"),
+            "Don't Save on the last tab must discard its text immediately:\n{}",
+            tui.screen()
+        );
+        assert_eq!(
+            tui.inventory().count("Untitled"),
+            1,
+            "quadpad must still have exactly one tab open:\n{}",
+            tui.screen()
+        );
+        assert!(
+            !tui.screen_has("●"),
+            "the reset tab must not still read as modified:\n{}",
+            tui.screen()
+        );
+    } // dropped here — the debounced save prunes the discarded text.
+
+    let restored = TuiDriver::new(QuadpadApp::with_persistence(data_dir.path()), COLS, ROWS);
+    assert!(
+        !restored.screen_has("discard me too"),
+        "a Don't Save discard on the last tab must stay gone after a restart:\n{}",
+        restored.screen()
+    );
+}
+
+/// Save on the *only* open tab has the same last-tab constraint as
+/// Don't Save: it must still write the file and leave quadpad with one
+/// tab open, reset to empty rather than still carrying the just-saved
+/// text.
+#[test]
+fn save_on_the_only_tab_writes_the_file_and_resets_the_tab() {
+    let dir = cwd_tempdir();
+    let filename = "quadpad_issue11_save_only_tab_target.txt";
+    let path = dir.path().join(filename);
+    std::fs::write(&path, "original").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    tui.ctrl_char('a');
+    tui.type_text("edited then saved on close of the only tab");
+    assert!(
+        tui.screen_has("●"),
+        "sanity: the opened tab should be modified"
+    );
+
+    tui.queue_dialog_events(choose_save());
+    tui.ctrl_char('w');
+
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read saved file"),
+        "edited then saved on close of the only tab",
+        "Save must write the edit to the tab's own file"
+    );
+    assert!(
+        !tui.screen_has("edited then saved on close of the only tab"),
+        "Save on the last tab must reset it to empty once the write succeeds:\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        tui.inventory().count("Untitled"),
+        1,
+        "quadpad must still have exactly one tab open:\n{}",
+        tui.screen()
+    );
+}
+
+/// Clicking × on a modified tab that is *not* the active one and
+/// choosing Cancel must leave the previously active tab active again —
+/// the one path where [`Scratchpad::activate`]'s call ahead of the
+/// prompt matters, since it's what makes `Self::save_active` target the
+/// right buffer on `Save`. Only one tab's editor paints at a time, so
+/// "the first tab is active" is checked by what's on screen, not by a
+/// label (both unnamed tabs read "Untitled").
+#[test]
+fn cancel_on_an_inactive_tabs_close_button_restores_the_previously_active_tab() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.type_text("first tab text");
+    tui.ctrl_char('n'); // second tab, now active; first tab stays modified.
+    assert!(
+        tui.screen_has("●"),
+        "sanity: the first tab should still be modified"
+    );
+
+    let (x, y) = tui
+        .tab_close_center(&WidgetId::new(TAB_BAR_ID), 0)
+        .expect("the first tab's close button is painted");
+    tui.queue_dialog_events(choose_cancel());
+    tui.click(x, y);
+
+    assert_eq!(tui.inventory().count("Untitled"), 2, "both tabs stay open");
+    assert!(
+        !tui.screen_has("first tab text"),
+        "the second (originally active) tab must be active again after Cancel, not the first:\n{}",
+        tui.screen()
+    );
+
+    let (tab_x, tab_y) = tui
+        .tab_center(&WidgetId::new(TAB_BAR_ID), 0)
+        .expect("the first tab is painted");
+    tui.click(tab_x, tab_y);
+    assert!(
+        tui.screen_has("first tab text"),
+        "the first tab's text must still be there once reactivated:\n{}",
+        tui.screen()
+    );
+}
