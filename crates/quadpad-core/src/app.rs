@@ -29,6 +29,14 @@ use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
 /// flow yet.
 const RECOVERY_NOTICE: &str = "Your tab layout couldn't be restored (the saved index was damaged), but your text was recovered.";
 
+/// Shown above the tab strip while the active tab's [`Tab::conflict`] is
+/// set — a focus check found its file changed on disk while it still
+/// had unsaved edits, so per CLAUDE.md's "never overwrite either side"
+/// neither this tab's text nor the file was touched. Stays up until the
+/// next save (which overwrites the disk copy) or the next focus check
+/// that finds the file unchanged again.
+const EXTERNAL_CHANGE_WARNING: &str = "This file changed on disk since you opened it, and this tab has unsaved edits — neither has been touched. Save to overwrite the disk copy with yours.";
+
 /// Whether `event` is a tab-bar click (activate or close) that
 /// [`quadraui`]'s runtime already moved keyboard focus away from the
 /// editor for — see [`QuadpadApp::handle`].
@@ -129,15 +137,34 @@ struct Tab {
     /// [`Scratchpad::snapshot`], what [`persistence::Store`] saves it
     /// under.
     path: Option<PathBuf>,
-    /// `path` is `Some` but the file is gone from disk — set once, from
+    /// `path` is `Some` but the file is gone from disk — set from
     /// [`Self::from_restored`] (see [`persistence::RestoredTab::missing`]'s
-    /// doc for when), and cleared the next time this tab saves
-    /// successfully (see [`Self::mark_saved`]), which writes the file
-    /// back into existence at that same path. Never re-checked against
-    /// the filesystem in between: a file that comes back on its own
-    /// (a remounted drive, say) still shows `(missing)` until the next
-    /// save, not the moment it reappears.
+    /// doc for when) and re-checked on every `WindowFocused(true)` by
+    /// [`Self::check_external_change`], and cleared either the next time
+    /// this tab saves successfully (see [`Self::mark_saved`]), which
+    /// writes the file back into existence at that same path, or the
+    /// next focus check that finds it there again.
     missing: bool,
+    /// Set by [`Self::check_external_change`] when a focus check finds
+    /// the file changed on disk while this tab still has unsaved edits —
+    /// neither side is safe to overwrite automatically, so this just
+    /// flags it for [`Scratchpad::view`]'s warning banner. Cleared by
+    /// [`Self::mark_saved`] (saving resolves the conflict by overwriting
+    /// the disk copy) and by the next focus check that finds the file
+    /// unchanged again.
+    conflict: bool,
+    /// This tab's text as of the last time it was known to match the
+    /// real file at [`Self::path`] — set on open ([`Self::from_opened`]),
+    /// restore ([`Self::from_restored`], read fresh off disk since the
+    /// persisted snapshot can itself be unsaved edits), save
+    /// ([`Self::mark_saved`]) and reload ([`Self::check_external_change`]).
+    /// `None` for a plain scratchpad or whenever the file can't currently
+    /// be read. [`Self::check_external_change`] compares this against a
+    /// fresh read to tell "the file changed since quadpad last looked"
+    /// from "this tab merely has unsaved edits", which a straight
+    /// buffer-vs-disk comparison can't: a modified buffer always differs
+    /// from disk, changed or not.
+    known_disk_text: Option<String>,
     /// The document's own undo-tree position (see
     /// [`quadraui_editor::Document::undo_tree_current_id`]) as of the
     /// last successful save — [`Self::is_modified`]'s clean point.
@@ -184,6 +211,8 @@ impl Tab {
             line_endings: LineEndings::new_for_platform(),
             path: None,
             missing: false,
+            conflict: false,
+            known_disk_text: None,
             saved_node_id: None,
             restored_dirty: false,
         }
@@ -193,14 +222,19 @@ impl Tab {
     /// line endings seeded straight in, with no undo history — like
     /// [`Self::new`]'s empty document, so the tab starts out clean (see
     /// [`Self::is_modified`]) until the user actually edits it.
+    /// [`Self::known_disk_text`] starts out as this same text, since it
+    /// is, right now, exactly what's on disk.
     fn from_opened(id: u64, path: PathBuf, decoded: DecodedText) -> Self {
+        let editor = new_editor(&decoded.text);
         Self {
             id,
-            editor: new_editor(&decoded.text),
+            editor,
             encoding: decoded.encoding,
             line_endings: decoded.endings,
             path: Some(path),
             missing: false,
+            conflict: false,
+            known_disk_text: Some(decoded.text),
             saved_node_id: None,
             restored_dirty: false,
         }
@@ -214,7 +248,10 @@ impl Tab {
     /// case it shrank somehow between saves. [`Self::restored_dirty`]
     /// carries over whether this tab still had unsaved edits when the
     /// app last closed, since the fresh document here has no undo tree
-    /// of its own to show that.
+    /// of its own to show that. [`Self::known_disk_text`] is read fresh
+    /// off the real file here rather than trusted from `restored.text`,
+    /// since the persisted snapshot can itself be an unsaved edit that
+    /// never reached disk.
     fn from_restored(restored: persistence::RestoredTab) -> Self {
         let mut tab = Self {
             id: restored.id,
@@ -223,9 +260,12 @@ impl Tab {
             line_endings: restored.line_endings,
             path: restored.path,
             missing: restored.missing,
+            conflict: false,
+            known_disk_text: None,
             saved_node_id: None,
             restored_dirty: restored.modified,
         };
+        tab.known_disk_text = tab.read_known_disk_text();
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
         let view_id = tab.editor.view_id();
@@ -372,13 +412,72 @@ impl Tab {
     /// clean point for [`Self::is_modified`] — never touching undo
     /// history itself, so everything typed before this save stays
     /// undoable after it, unlike clearing it to fake a clean state would
-    /// — and clears [`Self::missing`], since a save just wrote the file
-    /// back into existence at that same path.
+    /// — and clears [`Self::missing`] and [`Self::conflict`], since a
+    /// save just wrote the file back into existence at that same path,
+    /// resolving any conflict by overwriting whatever was there.
     fn mark_saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.missing = false;
+        self.conflict = false;
         self.restored_dirty = false;
         self.saved_node_id = self.document().and_then(|doc| doc.undo_tree_current_id());
+        self.known_disk_text = Some(self.editor.text());
+    }
+
+    /// This tab's file read and decoded fresh, for
+    /// [`Self::known_disk_text`]'s initial value at restore — `None` for
+    /// a plain scratchpad, a file that's missing or unreadable (already
+    /// covered by [`Self::missing`]), or content
+    /// [`crate::encoding::decode`] refuses.
+    fn read_known_disk_text(&self) -> Option<String> {
+        let path = self.path.as_ref()?;
+        let bytes = persistence::read_file(path).ok()?;
+        crate::encoding::decode(&bytes).ok().map(|d| d.text)
+    }
+
+    /// `QuadpadApp::handle`'s `WindowFocused(true)` response, for one
+    /// tab: does nothing for a plain scratchpad ([`Self::path`] is
+    /// `None`) or a file this process can't currently read (treated the
+    /// same as [`Self::missing`] — a transient read error reads the same
+    /// as "gone" either way, and the next focus check tries again).
+    /// Otherwise compares a fresh decode against [`Self::known_disk_text`]:
+    /// unchanged does nothing; changed while this tab has no unsaved
+    /// edits reloads it in place (the new text becomes both the live
+    /// document and the new clean point, like [`Self::from_opened`]);
+    /// changed while this tab has unsaved edits leaves both sides alone
+    /// and only sets [`Self::conflict`], per CLAUDE.md's "never overwrite
+    /// either side".
+    fn check_external_change(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Ok(bytes) = persistence::read_file(&path) else {
+            self.missing = true;
+            return;
+        };
+        let Ok(decoded) = crate::encoding::decode(&bytes) else {
+            // Nothing safe to do with content `decode` now refuses —
+            // Ctrl+O's own failure dialog is where a user discovers why,
+            // if they go looking for this file again.
+            return;
+        };
+        if self.known_disk_text.as_deref() == Some(decoded.text.as_str()) {
+            self.missing = false;
+            return;
+        }
+        if self.is_modified() {
+            self.missing = false;
+            self.conflict = true;
+            return;
+        }
+        self.editor = new_editor(&decoded.text);
+        self.encoding = decoded.encoding;
+        self.line_endings = decoded.endings;
+        self.missing = false;
+        self.conflict = false;
+        self.saved_node_id = None;
+        self.restored_dirty = false;
+        self.known_disk_text = Some(decoded.text);
     }
 }
 
@@ -498,6 +597,16 @@ impl Scratchpad {
         self.tabs
             .insert(self.active + 1, Tab::from_opened(id, path, decoded));
         self.active += 1;
+    }
+
+    /// `QuadpadApp::handle`'s `WindowFocused(true)` response: checks
+    /// every file-backed tab against its own file, not just the active
+    /// one — see [`Tab::check_external_change`] for what each tab does
+    /// with what it finds.
+    fn check_external_changes(&mut self) {
+        for tab in &mut self.tabs {
+            tab.check_external_change();
+        }
     }
 
     /// Makes the tab at `index` active, if it exists.
@@ -677,6 +786,9 @@ impl View for Scratchpad {
         let mut rows = Vec::with_capacity(4);
         if let Some(notice) = self.recovery_notice {
             rows.push(text(notice));
+        }
+        if self.active_tab().conflict {
+            rows.push(text(EXTERNAL_CHANGE_WARNING));
         }
         rows.push(self.tab_bar_node());
         rows.push(self.active_tab().editor.node(ScratchpadMsg::Editor));
@@ -1380,6 +1492,13 @@ impl AppLogic for QuadpadApp {
             for path in files {
                 self.open_path(path, backend);
             }
+            Reaction::Redraw
+        } else if matches!(event, UiEvent::WindowFocused(true)) {
+            // The window regained focus: check every file-backed tab
+            // against its own file now, rather than on some polling
+            // cadence — see `Tab::check_external_change` for what each
+            // tab does with what it finds.
+            self.run.check_external_changes();
             Reaction::Redraw
         } else {
             AppLogic::handle(&mut self.run, event, backend)
