@@ -9,12 +9,12 @@ use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::compose::TabDropInstruction;
 use quadraui::{
     Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DROP_OVERLAY_ZONE_ID,
-    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, EditorHit, FR_PANEL_WIDTH,
-    FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle,
-    FrameTree, GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions,
-    Modifiers, MouseButton, NamedKey, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
-    StatusBarSegment, Surface, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout,
-    TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
+    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, FR_PANEL_WIDTH, FileDialogOptions,
+    FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree,
+    GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions, Modifiers,
+    NamedKey, Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabGroup,
+    TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout, TabGroupState, TabGroupTab, TextDisplay,
+    TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
@@ -69,29 +69,6 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// to open the file at all.
 fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
-}
-
-/// A character's class for [`Tab::word_range_at`]'s double-click word
-/// selection: a run of the same class is what a double-click on one of
-/// its characters selects — word characters, whitespace, or everything
-/// else (punctuation), the same three-way split
-/// `quadraui::app::EditorWidget`'s own (private) double-click handling
-/// uses.
-#[derive(PartialEq, Eq)]
-enum CharClass {
-    Word,
-    Space,
-    Other,
-}
-
-fn char_class(c: char) -> CharClass {
-    if c.is_alphanumeric() || c == '_' {
-        CharClass::Word
-    } else if c.is_whitespace() {
-        CharClass::Space
-    } else {
-        CharClass::Other
-    }
 }
 
 /// Prefix for a pane's own editor widget id — [`pane_editor_id`] appends
@@ -486,106 +463,6 @@ impl Tab {
         let top = quadraui::behaviour::scroll::ensure_visible(view.scroll_top(), rows, start.line);
         let left = quadraui::behaviour::scroll::ensure_visible(view.scroll_left(), cols, start.col);
         view.set_scroll(top, left);
-    }
-
-    /// `pos`, clamped to a line/column [`Self::document`] can actually
-    /// hold — [`Self::clamp_pos`] with [`Pos`] in and out, for a pane
-    /// body press's own cursor placement.
-    fn clamp_to_doc(&self, pos: Pos) -> Pos {
-        let (line, col) = self.clamp_pos((pos.line, pos.col));
-        Pos::new(line, col)
-    }
-
-    /// A left press (with no Shift) on this tab's own pane body: a
-    /// single cursor at `pos`, replacing whatever was selected —
-    /// `quadraui::app::EditorWidget`'s own `InputKind::Place` with
-    /// `extend: false`, built directly against [`Selections`]/`View`
-    /// since nothing public on `EditorWidget` constructs that input
-    /// outside its own `node`'s `quadraui::app::Node`-only wiring (see
-    /// [`QuadpadApp::handle_editor_event`]'s doc for why this crate
-    /// drives pointer input this way instead).
-    fn place_cursor(&mut self, pos: Pos) {
-        let pos = self.clamp_to_doc(pos);
-        let view_id = self.editor.view_id();
-        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
-            view.set_selections(Selections::cursor(pos));
-        }
-    }
-
-    /// A Shift-held press, or a drag, on this tab's own pane body: keeps
-    /// the current selection's anchor and moves its head to `pos` —
-    /// `InputKind::Place` with `extend: true`'s equivalent.
-    fn extend_selection_to(&mut self, pos: Pos) {
-        let pos = self.clamp_to_doc(pos);
-        let anchor = self
-            .editor
-            .selections()
-            .map(|s| s.primary().anchor)
-            .unwrap_or(pos);
-        let view_id = self.editor.view_id();
-        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
-            view.set_selections(Selections::single(Selection::new(anchor, pos)));
-        }
-    }
-
-    /// A double-click on this tab's own pane body: selects the run of
-    /// word, whitespace or punctuation characters at `pos` (see
-    /// [`char_class`]) — `InputKind::SelectWord`'s equivalent. `extend`
-    /// (Shift held) keeps the current selection's anchor and grows to
-    /// the far edge of that run instead of replacing it, matching
-    /// `EditorWidget`'s own `SelectWord` handling. Falls back to
-    /// [`Self::place_cursor`] when `pos`'s line is empty — nothing to
-    /// select a run of.
-    fn select_word_at(&mut self, pos: Pos, extend: bool) {
-        let Some((start, end)) = self.word_range_at(pos) else {
-            return self.place_cursor(pos);
-        };
-        let anchor = if extend {
-            self.editor
-                .selections()
-                .map(|s| s.primary().anchor)
-                .unwrap_or(start)
-        } else {
-            start
-        };
-        let view_id = self.editor.view_id();
-        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
-            view.set_selections(Selections::single(Selection::new(anchor, end)));
-        }
-    }
-
-    /// The `[start, end)` range of same-[`char_class`] characters
-    /// around `pos` on its own line, or `None` if that line has nothing
-    /// at `pos` to run from (an empty line, or `pos` past its end).
-    fn word_range_at(&self, pos: Pos) -> Option<(Pos, Pos)> {
-        let doc = self.document()?;
-        let line = doc.line(pos.line)?;
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            return None;
-        }
-        let col = pos.col.min(chars.len() - 1);
-        let class = char_class(chars[col]);
-        let mut start = col;
-        while start > 0 && char_class(chars[start - 1]) == class {
-            start -= 1;
-        }
-        let mut end = col;
-        while end + 1 < chars.len() && char_class(chars[end + 1]) == class {
-            end += 1;
-        }
-        Some((Pos::new(pos.line, start), Pos::new(pos.line, end + 1)))
-    }
-
-    /// A wheel event on this tab's own pane body: scrolls `lines` (signed
-    /// — negative scrolls up), clamped to never go negative.
-    fn scroll_by(&mut self, lines: isize) {
-        let view_id = self.editor.view_id();
-        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
-            let top = (view.scroll_top() as isize + lines).max(0) as usize;
-            let left = view.scroll_left();
-            view.set_scroll(top, left);
-        }
     }
 
     /// F5's "insert date/time" (#13): inserts `text` at the cursor as
@@ -1399,7 +1276,7 @@ impl PaneFrame {
 /// (there is no setup hook `Run`'s own `View` + `AppLogic::setup` combo
 /// relied on, now that nothing here implements `View` at all).
 pub struct QuadpadApp {
-    run: Scratchpad,
+    pad: Scratchpad,
     /// `None` for [`Self::new`] — no persistence at all, which is also
     /// what keeps every pre-existing black-box test free of filesystem
     /// side effects, since they all build a `QuadpadApp` this way.
@@ -1456,7 +1333,7 @@ impl QuadpadApp {
     pub fn new() -> Self {
         let settings = Settings::default();
         Self {
-            run: Scratchpad::new(settings.keymap),
+            pad: Scratchpad::new(settings.keymap),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
@@ -1506,7 +1383,7 @@ impl QuadpadApp {
         let mut scratchpad = Scratchpad::from_restored(store.load(), settings.keymap);
         scratchpad.settings_notice = notice;
         Self {
-            run: scratchpad,
+            pad: scratchpad,
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
@@ -1525,11 +1402,11 @@ impl QuadpadApp {
     /// replaces a malformed one, so the notice about it is cleared too.
     fn toggle_keymap(&mut self) {
         self.settings.keymap = self.settings.keymap.toggled();
-        self.run.set_keymap(self.settings.keymap);
+        self.pad.set_keymap(self.settings.keymap);
         if let Some(dir) = &self.data_dir
             && settings::save(dir, &self.settings).is_ok()
         {
-            self.run.settings_notice = None;
+            self.pad.settings_notice = None;
         }
     }
 
@@ -1542,13 +1419,13 @@ impl QuadpadApp {
         let Some(dir) = &self.data_dir else { return };
         match settings::load(dir) {
             LoadOutcome::Loaded(settings) => {
-                self.run.set_keymap(settings.keymap);
-                self.run.settings_notice = None;
+                self.pad.set_keymap(settings.keymap);
+                self.pad.settings_notice = None;
                 self.settings = settings;
             }
             LoadOutcome::Missing => {}
             LoadOutcome::Malformed(reason) => {
-                self.run.settings_notice = Some(settings_notice(&reason));
+                self.pad.settings_notice = Some(settings_notice(&reason));
             }
         }
     }
@@ -1571,8 +1448,8 @@ impl QuadpadApp {
     /// [`Self::tick`] calls it once the deadline has actually passed.
     fn flush(&mut self) {
         let Some(store) = &self.store else { return };
-        let (tabs, active, next_id) = self.run.snapshot();
-        store.save_with_layout(&tabs, active, next_id, Some(&self.run.layout));
+        let (tabs, active, next_id) = self.pad.snapshot();
+        store.save_with_layout(&tabs, active, next_id, Some(&self.pad.layout));
         self.debounce.clear();
     }
 
@@ -1584,7 +1461,7 @@ impl QuadpadApp {
     fn find_group_bounds(&self) -> Rect {
         self.pane_frame
             .borrow()
-            .pane(self.run.focused_pane)
+            .pane(self.pad.focused_pane)
             .map(|p| p.editor_bounds)
             .unwrap_or_default()
     }
@@ -1600,7 +1477,7 @@ impl QuadpadApp {
         self.find.panel.sel_anchor = (!self.find.panel.query.is_empty()).then_some(0);
         self.find.panel.rebuild_hit_regions();
         self.find.visible = true;
-        self.find.anchor = self.run.active_tab().cursor_pos();
+        self.find.anchor = self.pad.active_tab().cursor_pos();
         backend.set_focus(Some(self.find.panel.id));
         self.search();
         Reaction::Redraw
@@ -1624,7 +1501,7 @@ impl QuadpadApp {
         let case_sensitive = self.find.panel.case_sensitive;
         let query = self.find.panel.query.clone();
         self.find.matches = self
-            .run
+            .pad
             .active_tab()
             .document()
             .map(|doc| find::find_all(doc, &query, case_sensitive))
@@ -1703,7 +1580,7 @@ impl QuadpadApp {
     /// scrolls it into view, if there is one.
     fn jump_to_current(&mut self) {
         if let Some(m) = self.find.current.and_then(|i| self.find.matches.get(i)) {
-            self.run.active_tab_mut().select_range(m.start, m.end);
+            self.pad.active_tab_mut().select_range(m.start, m.end);
         }
     }
 
@@ -1730,7 +1607,7 @@ impl QuadpadApp {
             return;
         };
         let replacement = self.find.panel.replacement.clone();
-        let tab = self.run.active_tab_mut();
+        let tab = self.pad.active_tab_mut();
         if let Some(doc) = tab.document_mut() {
             find::replace_one(doc, m, &replacement);
         }
@@ -1751,7 +1628,7 @@ impl QuadpadApp {
         }
         let replacement = self.find.panel.replacement.clone();
         let matches = self.find.matches.clone();
-        let tab = self.run.active_tab_mut();
+        let tab = self.pad.active_tab_mut();
         if let Some(doc) = tab.document_mut() {
             find::replace_all(doc, &matches, &replacement);
         }
@@ -1780,7 +1657,7 @@ impl QuadpadApp {
             FindReplaceEvent::ReplaceAll => self.replace_all(),
             FindReplaceEvent::Close => {
                 self.find.visible = false;
-                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+                backend.set_focus(Some(pane_editor_id(self.pad.focused_pane)));
             }
             FindReplaceEvent::FieldEdited { .. } | FindReplaceEvent::Toggled { .. } => {}
         }
@@ -1861,9 +1738,9 @@ impl QuadpadApp {
         match key {
             Key::Char(c)
                 if c.eq_ignore_ascii_case(&'w')
-                    && self.run.tab_is_modified(self.run.active_tab_id()) =>
+                    && self.pad.tab_is_modified(self.pad.active_tab_id()) =>
             {
-                Some(self.request_close_tab(self.run.active_tab_id(), backend))
+                Some(self.request_close_tab(self.pad.active_tab_id(), backend))
             }
             _ => None,
         }
@@ -1881,7 +1758,7 @@ impl QuadpadApp {
     /// that handler held.
     fn tab_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
         if let Some(delta) = quadraui::Workspace::cycle_delta(key, modifiers) {
-            self.run.cycle(delta);
+            self.pad.cycle(delta);
             return Some(Reaction::Redraw);
         }
         let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
@@ -1890,11 +1767,11 @@ impl QuadpadApp {
         }
         match key {
             Key::Char(c) if c.eq_ignore_ascii_case(&'n') => {
-                self.run.open_tab();
+                self.pad.open_tab();
                 Some(Reaction::Redraw)
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'w') => {
-                self.run.close_tab(self.run.active_tab_id());
+                self.pad.close_tab(self.pad.active_tab_id());
                 Some(Reaction::Redraw)
             }
             _ => None,
@@ -1918,7 +1795,7 @@ impl QuadpadApp {
         let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
         match key {
             Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'g') => {
-                self.run.active_tab_mut().editor.open_command_line();
+                self.pad.active_tab_mut().editor.open_command_line();
                 Some(Reaction::Redraw)
             }
             _ => None,
@@ -1935,7 +1812,7 @@ impl QuadpadApp {
         let text = jiff::ZonedDateTime::now()
             .strftime("%I:%M %p %m/%d/%Y")
             .to_string();
-        self.run.active_tab_mut().insert_text_at_cursor(&text);
+        self.pad.active_tab_mut().insert_text_at_cursor(&text);
         Some(Reaction::Redraw)
     }
 
@@ -2017,8 +1894,8 @@ impl QuadpadApp {
     /// is never the one that ends up stored on the resulting [`Tab`].
     fn open_path(&mut self, path: PathBuf, backend: &mut dyn Backend) {
         let path = absolute_path(path);
-        if let Some(tab_id) = self.run.tab_id_for_path(&path) {
-            self.run.focus_tab(tab_id);
+        if let Some(tab_id) = self.pad.tab_id_for_path(&path) {
+            self.pad.focus_tab(tab_id);
             return;
         }
         let bytes = match persistence::read_file(&path) {
@@ -2033,7 +1910,7 @@ impl QuadpadApp {
             }
         };
         match crate::encoding::decode(&bytes) {
-            Ok(decoded) => self.run.open_file_tab(path, decoded),
+            Ok(decoded) => self.pad.open_file_tab(path, decoded),
             Err(err) => show_error_dialog(
                 backend,
                 "Can't open file",
@@ -2050,7 +1927,7 @@ impl QuadpadApp {
     /// Save As must leave the tab open rather than close over a save
     /// that never landed.
     fn save_active(&mut self, backend: &mut dyn Backend) -> bool {
-        match self.run.active_tab().path.clone() {
+        match self.pad.active_tab().path.clone() {
             Some(path) => self.write_active_to(backend, path),
             None => self.save_active_as(backend),
         }
@@ -2063,7 +1940,7 @@ impl QuadpadApp {
     /// a write that failed.
     fn save_active_as(&mut self, backend: &mut dyn Backend) -> bool {
         let initial_filename = self
-            .run
+            .pad
             .active_tab()
             .path
             .as_ref()
@@ -2086,10 +1963,10 @@ impl QuadpadApp {
     /// guessing why Ctrl+S did nothing. Returns whether the write
     /// succeeded.
     fn write_active_to(&mut self, backend: &mut dyn Backend, path: PathBuf) -> bool {
-        let bytes = self.run.active_tab().encode_bytes();
+        let bytes = self.pad.active_tab().encode_bytes();
         match persistence::save_file(&path, &bytes) {
             Ok(()) => {
-                self.run.active_tab_mut().mark_saved(path);
+                self.pad.active_tab_mut().mark_saved(path);
                 true
             }
             Err(err) => {
@@ -2175,23 +2052,23 @@ impl QuadpadApp {
     /// leaves the tab open rather than discarding it on a save that
     /// never happened.
     fn request_close_tab(&mut self, tab_id: u64, backend: &mut dyn Backend) -> Reaction {
-        if !self.run.tab_is_modified(tab_id) {
-            self.run.close_tab(tab_id);
+        if !self.pad.tab_is_modified(tab_id) {
+            self.pad.close_tab(tab_id);
             return Reaction::Redraw;
         }
-        let previously_active = self.run.active_tab_id();
-        self.run.focus_tab(tab_id);
-        let tab_name = self.run.active_tab().display_name();
+        let previously_active = self.pad.active_tab_id();
+        self.pad.focus_tab(tab_id);
+        let tab_name = self.pad.active_tab().display_name();
         match self.confirm_close(backend, &tab_name) {
             SaveChoice::Cancel => {
-                self.run.focus_tab(previously_active);
+                self.pad.focus_tab(previously_active);
             }
             SaveChoice::DontSave => {
-                self.run.force_close_tab(tab_id);
+                self.pad.force_close_tab(tab_id);
             }
             SaveChoice::Save => {
                 if self.save_active(backend) {
-                    self.run.force_close_tab(tab_id);
+                    self.pad.force_close_tab(tab_id);
                 }
             }
         }
@@ -2207,13 +2084,13 @@ impl QuadpadApp {
     /// lookup stays a plain `Option` rather than an `expect` because
     /// nothing upstream promises it never happens).
     fn pane_id_at(&self, pane_idx: usize) -> Option<PaneId> {
-        self.run.layout.panes().get(pane_idx).map(|p| p.id)
+        self.pad.layout.panes().get(pane_idx).map(|p| p.id)
     }
 
     /// The pane whose own editor widget id (see [`pane_editor_id`]) is
     /// `id`, if any.
     fn pane_for_editor_id(&self, id: WidgetId) -> Option<PaneId> {
-        self.run
+        self.pad
             .layout
             .panes()
             .iter()
@@ -2224,7 +2101,7 @@ impl QuadpadApp {
     /// The pane whose own markdown preview widget id (see
     /// [`pane_preview_id`]) is `id`, if any.
     fn pane_for_preview_id(&self, id: WidgetId) -> Option<PaneId> {
-        self.run
+        self.pad
             .layout
             .panes()
             .iter()
@@ -2249,8 +2126,8 @@ impl QuadpadApp {
                 else {
                     return Reaction::Continue;
                 };
-                self.run.layout.activate_tab(pane, tab_id);
-                self.run.focused_pane = pane;
+                self.pad.layout.activate_tab(pane, tab_id);
+                self.pad.focused_pane = pane;
                 backend.set_focus(Some(pane_editor_id(pane)));
                 Reaction::Redraw
             }
@@ -2262,24 +2139,24 @@ impl QuadpadApp {
                 // same save prompt Ctrl+W gets from
                 // `Self::close_shortcut`. A clean tab (or one that turns
                 // out not to exist) just closes outright.
-                let reaction = if self.run.tab_is_modified(tab_id) {
+                let reaction = if self.pad.tab_is_modified(tab_id) {
                     self.request_close_tab(tab_id, backend)
                 } else {
-                    self.run.close_tab(tab_id);
+                    self.pad.close_tab(tab_id);
                     Reaction::Redraw
                 };
-                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+                backend.set_focus(Some(pane_editor_id(self.pad.focused_pane)));
                 reaction
             }
             TabGroupEvent::DividerResized { divider_idx, ratio } => {
-                self.run.layout.set_divider_ratio(divider_idx, ratio);
+                self.pad.layout.set_divider_ratio(divider_idx, ratio);
                 Reaction::Redraw
             }
             TabGroupEvent::PaneFocused { pane_idx } => {
                 let Some(pane) = self.pane_id_at(pane_idx) else {
                     return Reaction::Continue;
                 };
-                self.run.focused_pane = pane;
+                self.pad.focused_pane = pane;
                 backend.set_focus(Some(pane_editor_id(pane)));
                 Reaction::Redraw
             }
@@ -2288,7 +2165,7 @@ impl QuadpadApp {
                 instruction,
             } => {
                 self.apply_tab_drop(&tab_id, instruction);
-                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+                backend.set_focus(Some(pane_editor_id(self.pad.focused_pane)));
                 Reaction::Redraw
             }
             // `NewTabRequested`/the applied-drop events: `TabGroup`
@@ -2316,7 +2193,7 @@ impl QuadpadApp {
                 pane_idx, to_idx, ..
             } => {
                 if let Some(pane) = self.pane_id_at(pane_idx) {
-                    self.run.layout.move_tab(tab_id, pane, to_idx);
+                    self.pad.layout.move_tab(tab_id, pane, to_idx);
                 }
             }
             TabDropInstruction::MoveToPane {
@@ -2325,8 +2202,8 @@ impl QuadpadApp {
                 ..
             } => {
                 if let Some(pane) = self.pane_id_at(to_pane_idx) {
-                    self.run.layout.move_tab(tab_id, pane, insert_idx);
-                    self.run.focused_pane = pane;
+                    self.pad.layout.move_tab(tab_id, pane, insert_idx);
+                    self.pad.focused_pane = pane;
                 }
             }
             TabDropInstruction::SplitToNewPane {
@@ -2339,22 +2216,33 @@ impl QuadpadApp {
                     let new_first = matches!(edge, DropEdge::Left | DropEdge::Top);
                     let direction = from_quadraui_direction(split_direction);
                     if let Some(new_pane) = self
-                        .run
+                        .pad
                         .layout
                         .split_tab_into(target, tab_id, direction, new_first)
                     {
-                        self.run.focused_pane = new_pane;
+                        self.pad.focused_pane = new_pane;
                     }
                 }
             }
         }
     }
 
-    /// One `UiEvent::Editor`/`UiEvent::TextDisplay` reported by a pane's
-    /// own editor or markdown preview body — a press/drag places or
-    /// extends a selection, a double-click selects the word under it, a
-    /// wheel scrolls, and any of them also focuses that pane, the same
-    /// way a tab-strip click does.
+    /// One `UiEvent::Editor` reported by a pane's own editor body —
+    /// focuses that pane, the same way a tab-strip click does.
+    ///
+    /// Does not place the cursor, extend a selection, select a
+    /// double-clicked word or scroll the wheel: `quadraui::app::EditorWidget`
+    /// only applies that kind of input through
+    /// [`quadraui::app::EditorWidget::update`]'s `EditorInput`, and the
+    /// only public `EditorInput` constructor is
+    /// [`quadraui::app::EditorInput::key`] — the pointer/wheel
+    /// `InputKind` variants and `input_for` that build the rest are
+    /// private, reachable only through `EditorWidget::node`'s own
+    /// `quadraui::app::Node`-hosted wiring, which a `TabGroup` pane body
+    /// (not a `View`) never uses. See the `BLOCKED_ON_UPSTREAM` request
+    /// for a public constructor; until that lands, clicking, dragging,
+    /// double-clicking and wheel-scrolling inside a pane body only
+    /// focus it, with no other effect.
     fn handle_editor_event(
         &mut self,
         id: WidgetId,
@@ -2364,46 +2252,10 @@ impl QuadpadApp {
         let Some(pane) = self.pane_for_editor_id(id) else {
             return Reaction::Continue;
         };
-        self.run.focused_pane = pane;
+        self.pad.focused_pane = pane;
         backend.set_focus(Some(id));
-        let tab = self.run.active_tab_mut();
-        match event {
-            EditorEvent::Pointer {
-                hit,
-                col,
-                kind,
-                mods,
-            } => {
-                let line = match hit {
-                    EditorHit::BufferPos { line, .. } => line,
-                    EditorHit::Gutter { line_idx, .. } => line_idx,
-                    _ => return Reaction::Redraw,
-                };
-                let col = if matches!(hit, EditorHit::Gutter { .. }) {
-                    0
-                } else {
-                    col
-                };
-                let pos = Pos::new(line, col);
-                match kind {
-                    PointerKind::Down(MouseButton::Left) if mods.shift => {
-                        tab.extend_selection_to(pos)
-                    }
-                    PointerKind::Down(MouseButton::Left) => tab.place_cursor(pos),
-                    PointerKind::Move => tab.extend_selection_to(pos),
-                    PointerKind::DoubleClick(MouseButton::Left) => {
-                        tab.select_word_at(pos, mods.shift)
-                    }
-                    _ => {}
-                }
-                Reaction::Redraw
-            }
-            EditorEvent::Wheel { dy, .. } if dy != 0.0 => {
-                tab.scroll_by(if dy > 0.0 { -3 } else { 3 });
-                Reaction::Redraw
-            }
-            _ => Reaction::Redraw,
-        }
+        let _ = event;
+        Reaction::Redraw
     }
 
     /// Every key the shortcut chain and every other registered widget
@@ -2418,7 +2270,7 @@ impl QuadpadApp {
     /// own doc names exactly this case ("a host that drives
     /// `EditorInput`s with no viewport of their own").
     fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers, backend: &dyn Backend) {
-        let pane = self.run.focused_pane;
+        let pane = self.pad.focused_pane;
         if let Some(rect) = self.pane_frame.borrow().pane(pane).map(|p| p.editor_bounds) {
             let rows = (rect.height / backend.line_height().max(1.0))
                 .floor()
@@ -2426,12 +2278,12 @@ impl QuadpadApp {
             let cols = (rect.width / backend.char_width().max(1.0))
                 .floor()
                 .max(0.0) as usize;
-            self.run
+            self.pad
                 .active_tab_mut()
                 .editor
                 .set_viewport_size(rows, cols);
         }
-        let tab = self.run.active_tab_mut();
+        let tab = self.pad.active_tab_mut();
         tab.editor.update(EditorInput::key(key, modifiers));
         tab.resync_line_endings();
     }
@@ -2498,7 +2350,7 @@ impl AppLogic for QuadpadApp {
     type AreaId = ();
 
     fn setup(&mut self, backend: &mut dyn Backend) {
-        backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+        backend.set_focus(Some(pane_editor_id(self.pad.focused_pane)));
         // Ctrl+Shift+V (#16): registering it as a `Global` accelerator is
         // what makes it reach `Self::handle` as `UiEvent::Accelerator` at
         // all — `crate::runtime::preprocess_event`'s own built-in
@@ -2553,13 +2405,13 @@ impl AppLogic for QuadpadApp {
         let viewport = backend.viewport();
         let lh = backend.line_height();
         let mut notices: Vec<&str> = Vec::new();
-        if let Some(notice) = self.run.recovery_notice {
+        if let Some(notice) = self.pad.recovery_notice {
             notices.push(notice);
         }
-        if let Some(notice) = self.run.settings_notice.as_deref() {
+        if let Some(notice) = self.pad.settings_notice.as_deref() {
             notices.push(notice);
         }
-        if self.run.active_tab().conflict {
+        if self.pad.active_tab().conflict {
             notices.push(EXTERNAL_CHANGE_WARNING);
         }
         let cols = (viewport.width / backend.char_width().max(1.0))
@@ -2579,7 +2431,7 @@ impl AppLogic for QuadpadApp {
 
         let status_rect = Rect::new(0.0, (viewport.height - lh).max(y), viewport.width, lh);
         let group_rect = Rect::new(0.0, y, viewport.width, (status_rect.y - y).max(0.0));
-        let group = self.run.build_tab_group();
+        let group = self.pad.build_tab_group();
         let painted = backend
             .draw_dyn(group_rect, &group, &())
             .downcast_ref::<TabGroupPrimitiveLayout>()
@@ -2595,11 +2447,11 @@ impl AppLogic for QuadpadApp {
             // `TabGroup` left for it — the same `content_bounds` contract
             // `examples/common/tab_group_demo.rs` paints its own bodies
             // through.
-            for (pane, pane_layout) in self.run.layout.panes().iter().zip(&layout.panes) {
+            for (pane, pane_layout) in self.pad.layout.panes().iter().zip(&layout.panes) {
                 let content = pane_layout.content_bounds;
                 let tab_id = pane.tabs[pane.active];
                 let tab = self
-                    .run
+                    .pad
                     .tab_by_id(tab_id)
                     .expect("every pane's active tab is one of Scratchpad::tabs");
                 let (editor_bounds, preview_bounds) = if tab.preview_visible {
@@ -2625,7 +2477,7 @@ impl AppLogic for QuadpadApp {
                     && preview_rect.width > 0.0
                     && preview_rect.height > 0.0
                 {
-                    let preview = self.run.preview_descriptor(pane.id, tab);
+                    let preview = self.pad.preview_descriptor(pane.id, tab);
                     backend.draw_dyn(preview_rect, &preview, &());
                 }
                 frame.panes.push(CachedPane {
@@ -2650,7 +2502,7 @@ impl AppLogic for QuadpadApp {
         }
         *self.pane_frame.borrow_mut() = frame;
 
-        let status = self.run.status_bar_descriptor();
+        let status = self.pad.status_bar_descriptor();
         backend.draw_dyn(status_rect, &status, &());
 
         if !self.find.visible {
@@ -2679,32 +2531,34 @@ impl AppLogic for QuadpadApp {
         tree.push(
             WidgetId::new(TAB_GROUP_ID),
             frame.group_rect,
-            Box::new(self.run.build_tab_group()),
+            Box::new(self.pad.build_tab_group()),
         );
         for pane in &frame.panes {
-            let Some(p) = self.run.layout.pane(pane.id) else {
+            let Some(p) = self.pad.layout.pane(pane.id) else {
                 continue;
             };
-            let Some(tab) = self.run.tab_by_id(p.tabs[p.active]) else {
+            let Some(tab) = self.pad.tab_by_id(p.tabs[p.active]) else {
                 continue;
             };
+            let mut descriptor = tab.editor.descriptor(pane.editor_bounds);
+            descriptor.id = pane_editor_id(pane.id);
             tree.push(
                 pane_editor_id(pane.id),
                 pane.editor_bounds,
-                Box::new(tab.editor.descriptor(pane.editor_bounds)),
+                Box::new(descriptor),
             );
             if let Some(preview_rect) = pane.preview_bounds {
                 tree.push(
                     pane_preview_id(pane.id),
                     preview_rect,
-                    Box::new(self.run.preview_descriptor(pane.id, tab)),
+                    Box::new(self.pad.preview_descriptor(pane.id, tab)),
                 );
             }
         }
         tree.push(
             WidgetId::new(STATUS_BAR_ID),
             frame.status_rect,
-            Box::new(self.run.status_bar_descriptor()),
+            Box::new(self.pad.status_bar_descriptor()),
         );
         if self.find.visible {
             tree.push(
@@ -2732,7 +2586,7 @@ impl AppLogic for QuadpadApp {
         let before = self
             .store
             .as_ref()
-            .map(|_| (self.run.snapshot(), self.run.layout.clone()));
+            .map(|_| (self.pad.snapshot(), self.pad.layout.clone()));
         let reaction = match event {
             UiEvent::FindReplace(id, fr_event) if id == self.find.panel.id => {
                 self.handle_find_replace(fr_event, backend);
@@ -2745,10 +2599,10 @@ impl AppLogic for QuadpadApp {
             UiEvent::TextDisplay(id, TextDisplayEvent::Scrolled { new_offset }) => {
                 match self
                     .pane_for_preview_id(id)
-                    .and_then(|pane| self.run.layout.pane(pane).map(|p| p.tabs[p.active]))
+                    .and_then(|pane| self.pad.layout.pane(pane).map(|p| p.tabs[p.active]))
                 {
                     Some(tab_id) => {
-                        if let Some(tab) = self.run.tab_by_id_mut(tab_id) {
+                        if let Some(tab) = self.pad.tab_by_id_mut(tab_id) {
                             tab.preview_scroll = new_offset;
                         }
                         Reaction::Redraw
@@ -2792,7 +2646,7 @@ impl AppLogic for QuadpadApp {
                 if seg_id == WidgetId::new(KEYMAP_ACTION_ID) {
                     self.toggle_keymap();
                 } else if seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) {
-                    let tab = self.run.active_tab_mut();
+                    let tab = self.pad.active_tab_mut();
                     let next = tab.line_endings.default_ending().next();
                     tab.line_endings.convert_to(next);
                 }
@@ -2802,7 +2656,7 @@ impl AppLogic for QuadpadApp {
                 // Ctrl+Shift+V (#16) — see `Self::setup`'s registration
                 // for why this arrives as `Accelerator`, never a raw
                 // `KeyPressed`.
-                self.run.toggle_preview();
+                self.pad.toggle_preview();
                 Reaction::Redraw
             }
             UiEvent::OpenRequested { files, .. } => {
@@ -2821,7 +2675,7 @@ impl AppLogic for QuadpadApp {
                 // against its own file now, rather than on some polling
                 // cadence — see `Tab::check_external_change` for what
                 // each tab does with what it finds.
-                self.run.check_external_changes();
+                self.pad.check_external_changes();
                 self.reload_settings();
                 Reaction::Redraw
             }
@@ -2833,7 +2687,7 @@ impl AppLogic for QuadpadApp {
             // focus changes, resizes) — keeps a quiet window from
             // pushing the save out indefinitely while still catching
             // every real edit.
-            if (self.run.snapshot(), self.run.layout.clone()) != before {
+            if (self.pad.snapshot(), self.pad.layout.clone()) != before {
                 self.debounce.mark_dirty(Instant::now());
             }
         }
@@ -2907,7 +2761,7 @@ mod tests {
     fn a_conflict_notice_wider_than_the_viewport_still_shows_its_start() {
         use quadraui::testing::ConformanceDriver;
         let mut app = QuadpadApp::new();
-        app.run.active_tab_mut().conflict = true;
+        app.pad.active_tab_mut().conflict = true;
         let tui = quadraui::tui::testing::TuiDriver::new(app, 120, 20);
         assert!(tui.screen_has("changed on disk since you opened it"));
     }
@@ -3185,7 +3039,7 @@ mod tests {
         // backend) doesn't panic; the black-box tests under `tests/`
         // exercise the real behaviour through `TuiDriver`/`GtkDriver`.
         let app = QuadpadApp::new();
-        let _ = app.run.build_tab_group();
+        let _ = app.pad.build_tab_group();
     }
 
     #[test]
@@ -3344,7 +3198,7 @@ mod tests {
 
     #[test]
     fn opening_a_relative_cli_argument_stores_an_absolute_path() {
-        // Same-module access to `QuadpadApp::run`/`Tab::path` (both
+        // Same-module access to `QuadpadApp::pad`/`Tab::path` (both
         // private) lets this inspect the stored path directly, rather
         // than only the file name a black-box screen assertion can see.
         let cwd = std::env::current_dir().expect("current dir");
@@ -3367,7 +3221,7 @@ mod tests {
         let tui = quadraui::tui::testing::TuiDriver::new(app, 20, 5);
         let stored = tui
             .app()
-            .run
+            .pad
             .active_tab()
             .path
             .clone()

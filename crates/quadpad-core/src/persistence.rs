@@ -149,10 +149,10 @@ impl Store {
         self.buffers_dir().join(format!("{id}.txt"))
     }
 
-    /// Same as [`Self::save`], but also persists `layout` — every
-    /// pane's tree position, tab list and active tab — alongside the
-    /// tab index, so [`Store::load`] can restore split editor groups,
-    /// not just the tabs themselves.
+    /// Persists `tabs`, `active` and `next_id` to the index, plus
+    /// `layout` — every pane's tree position, tab list and active tab —
+    /// so [`Store::load`] can restore split editor groups, not just the
+    /// tabs themselves.
     pub fn save_with_layout(
         &self,
         tabs: &[PendingTab],
