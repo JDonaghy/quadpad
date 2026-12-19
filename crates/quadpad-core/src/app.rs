@@ -140,10 +140,12 @@ struct Tab {
     /// `path` is `Some` but the file is gone from disk — set from
     /// [`Self::from_restored`] (see [`persistence::RestoredTab::missing`]'s
     /// doc for when) and re-checked on every `WindowFocused(true)` by
-    /// [`Self::check_external_change`], and cleared either the next time
-    /// this tab saves successfully (see [`Self::mark_saved`]), which
-    /// writes the file back into existence at that same path, or the
-    /// next focus check that finds it there again.
+    /// [`Self::check_external_change`], which clears it the moment the
+    /// file can be read again, reloaded or not (a conflict still clears
+    /// it too, since the file existing with different content is not
+    /// "missing" either). Also cleared the next time this tab saves
+    /// successfully (see [`Self::mark_saved`]), which writes the file
+    /// back into existence at that same path.
     missing: bool,
     /// Set by [`Self::check_external_change`] when a focus check finds
     /// the file changed on disk while this tab still has unsaved edits —
@@ -155,13 +157,16 @@ struct Tab {
     conflict: bool,
     /// This tab's text as of the last time it was known to match the
     /// real file at [`Self::path`] — set on open ([`Self::from_opened`]),
-    /// restore ([`Self::from_restored`], read fresh off disk since the
-    /// persisted snapshot can itself be unsaved edits), save
-    /// ([`Self::mark_saved`]) and reload ([`Self::check_external_change`]).
-    /// `None` for a plain scratchpad or whenever the file can't currently
-    /// be read. [`Self::check_external_change`] compares this against a
-    /// fresh read to tell "the file changed since quadpad last looked"
-    /// from "this tab merely has unsaved edits", which a straight
+    /// restore ([`Self::from_restored`] — the persisted snapshot itself,
+    /// for an unmodified tab, since that snapshot *is* the last known
+    /// disk text; see that function's doc for the modified case, which
+    /// has no such baseline), save ([`Self::mark_saved`]) and reload
+    /// ([`Self::check_external_change`]). `None` for a plain scratchpad,
+    /// a restored tab that was modified when the app last closed, or
+    /// whenever the file can't currently be read.
+    /// [`Self::check_external_change`] compares this against a fresh
+    /// read to tell "the file changed since quadpad last looked" from
+    /// "this tab merely has unsaved edits", which a straight
     /// buffer-vs-disk comparison can't: a modified buffer always differs
     /// from disk, changed or not.
     known_disk_text: Option<String>,
@@ -248,11 +253,28 @@ impl Tab {
     /// case it shrank somehow between saves. [`Self::restored_dirty`]
     /// carries over whether this tab still had unsaved edits when the
     /// app last closed, since the fresh document here has no undo tree
-    /// of its own to show that. [`Self::known_disk_text`] is read fresh
-    /// off the real file here rather than trusted from `restored.text`,
-    /// since the persisted snapshot can itself be an unsaved edit that
-    /// never reached disk.
+    /// of its own to show that.
+    ///
+    /// [`Self::known_disk_text`] comes from the snapshot itself, *not* a
+    /// fresh disk read, when `restored.modified` is false: an unmodified
+    /// tab was clean when it was last persisted, so its saved text
+    /// already equals what was on disk at that moment, and is exactly
+    /// the baseline the first post-restore [`Self::check_external_change`]
+    /// needs to notice a change made while quadpad wasn't running at
+    /// all. Reading the file fresh here instead would make that read
+    /// the baseline, and the very next focus check would then compare
+    /// disk against itself and always find "unchanged" — silently
+    /// missing the most common real case, editing the file in another
+    /// program while quadpad is closed.
+    ///
+    /// A *modified* snapshot has no such baseline: its text is this
+    /// tab's own unsaved edit, not what was on disk, and nothing persists
+    /// what was last known to be on disk at the time it was written. So
+    /// `known_disk_text` stays `None` here, and this tab can't detect an
+    /// external change until it next saves or is edited back to clean —
+    /// an accepted gap, not fixed by this function.
     fn from_restored(restored: persistence::RestoredTab) -> Self {
+        let known_disk_text = (!restored.modified).then(|| restored.text.clone());
         let mut tab = Self {
             id: restored.id,
             editor: new_editor(&restored.text),
@@ -261,11 +283,10 @@ impl Tab {
             path: restored.path,
             missing: restored.missing,
             conflict: false,
-            known_disk_text: None,
+            known_disk_text,
             saved_node_id: None,
             restored_dirty: restored.modified,
         };
-        tab.known_disk_text = tab.read_known_disk_text();
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
         let view_id = tab.editor.view_id();
@@ -424,29 +445,22 @@ impl Tab {
         self.known_disk_text = Some(self.editor.text());
     }
 
-    /// This tab's file read and decoded fresh, for
-    /// [`Self::known_disk_text`]'s initial value at restore — `None` for
-    /// a plain scratchpad, a file that's missing or unreadable (already
-    /// covered by [`Self::missing`]), or content
-    /// [`crate::encoding::decode`] refuses.
-    fn read_known_disk_text(&self) -> Option<String> {
-        let path = self.path.as_ref()?;
-        let bytes = persistence::read_file(path).ok()?;
-        crate::encoding::decode(&bytes).ok().map(|d| d.text)
-    }
-
     /// `QuadpadApp::handle`'s `WindowFocused(true)` response, for one
     /// tab: does nothing for a plain scratchpad ([`Self::path`] is
     /// `None`) or a file this process can't currently read (treated the
     /// same as [`Self::missing`] — a transient read error reads the same
     /// as "gone" either way, and the next focus check tries again).
     /// Otherwise compares a fresh decode against [`Self::known_disk_text`]:
-    /// unchanged does nothing; changed while this tab has no unsaved
+    /// unchanged clears [`Self::conflict`] too (a reverted external edit
+    /// is unchanged again, by this same comparison, so the warning banner
+    /// should not outlive it); changed while this tab has no unsaved
     /// edits reloads it in place (the new text becomes both the live
-    /// document and the new clean point, like [`Self::from_opened`]);
-    /// changed while this tab has unsaved edits leaves both sides alone
-    /// and only sets [`Self::conflict`], per CLAUDE.md's "never overwrite
-    /// either side".
+    /// document and the new clean point, like [`Self::from_opened`],
+    /// with the cursor and scroll clamped back to where they were rather
+    /// than reset to the top, same as [`Self::from_restored`]); changed
+    /// while this tab has unsaved edits leaves both sides alone and only
+    /// sets [`Self::conflict`], per CLAUDE.md's "never overwrite either
+    /// side".
     fn check_external_change(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
@@ -463,6 +477,7 @@ impl Tab {
         };
         if self.known_disk_text.as_deref() == Some(decoded.text.as_str()) {
             self.missing = false;
+            self.conflict = false;
             return;
         }
         if self.is_modified() {
@@ -470,6 +485,8 @@ impl Tab {
             self.conflict = true;
             return;
         }
+        let cursor = self.cursor();
+        let scroll = self.scroll();
         self.editor = new_editor(&decoded.text);
         self.encoding = decoded.encoding;
         self.line_endings = decoded.endings;
@@ -478,6 +495,13 @@ impl Tab {
         self.saved_node_id = None;
         self.restored_dirty = false;
         self.known_disk_text = Some(decoded.text);
+        let (line, col) = self.clamp_pos(cursor);
+        let (scroll_top, scroll_left) = self.clamp_pos(scroll);
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::cursor(Pos::new(line, col)));
+            view.set_scroll(scroll_top, scroll_left);
+        }
     }
 }
 
@@ -1656,6 +1680,124 @@ mod tests {
             "undoing past the save point means the live text no longer \
              matches what was last written to disk"
         );
+    }
+
+    /// A clean, file-backed tab (`modified: false`) restored from a
+    /// store, whose file then changes while quadpad isn't running at
+    /// all: the next focus check must still catch it. Regression test
+    /// for `Tab::from_restored` once trusting a fresh disk read as the
+    /// baseline instead of the snapshot made this undetectable — the
+    /// fresh read already matched the new disk text by the time
+    /// `check_external_change` looked.
+    #[test]
+    fn a_restored_unmodified_tab_detects_a_change_made_while_quadpad_was_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "original text").unwrap();
+
+        let restored = persistence::RestoredTab {
+            id: 0,
+            text: "original text".to_string(),
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings::new_for_platform(),
+            cursor: (0, 0),
+            scroll: (0, 0),
+            path: Some(path.clone()),
+            missing: false,
+            modified: false,
+        };
+        let mut tab = Tab::from_restored(restored);
+        assert!(!tab.is_modified());
+
+        // Edited by another program while quadpad was closed, before
+        // this run's first `WindowFocused(true)`.
+        std::fs::write(&path, "edited while quadpad was closed").unwrap();
+
+        tab.check_external_change();
+        assert_eq!(tab.editor.text(), "edited while quadpad was closed");
+        assert!(
+            !tab.is_modified(),
+            "an external reload is not itself an unsaved edit"
+        );
+    }
+
+    #[test]
+    fn check_external_change_does_nothing_when_the_file_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let mut tab = opened(0, path.to_str().unwrap(), "hello");
+
+        tab.check_external_change();
+        assert_eq!(tab.editor.text(), "hello");
+        assert!(!tab.conflict);
+        assert!(!tab.missing);
+    }
+
+    #[test]
+    fn check_external_change_flags_missing_then_clears_it_when_the_file_reappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let mut tab = opened(0, path.to_str().unwrap(), "hello");
+
+        std::fs::remove_file(&path).unwrap();
+        tab.check_external_change();
+        assert!(tab.missing);
+
+        std::fs::write(&path, "hello").unwrap();
+        tab.check_external_change();
+        assert!(
+            !tab.missing,
+            "the file reappearing with its known content clears the marker"
+        );
+    }
+
+    #[test]
+    fn check_external_change_sets_conflict_on_a_modified_tab_and_clears_it_once_reverted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let mut tab = opened(0, path.to_str().unwrap(), "hello");
+        tab.editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert!(tab.is_modified());
+
+        std::fs::write(&path, "changed on disk").unwrap();
+        tab.check_external_change();
+        assert!(
+            tab.conflict,
+            "neither side is safe to overwrite automatically"
+        );
+        assert_eq!(
+            tab.editor.text(),
+            "xhello",
+            "a conflict never touches the live buffer"
+        );
+
+        std::fs::write(&path, "hello").unwrap();
+        tab.check_external_change();
+        assert!(
+            !tab.conflict,
+            "the disk change reverting back to the known text clears the conflict"
+        );
+    }
+
+    #[test]
+    fn check_external_change_leaves_the_tab_alone_when_the_new_content_fails_to_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let mut tab = opened(0, path.to_str().unwrap(), "hello");
+
+        std::fs::write(&path, [0u8, 1, 2, 3, 0]).unwrap();
+        tab.check_external_change();
+        assert_eq!(
+            tab.editor.text(),
+            "hello",
+            "nothing safe to do with content decode refuses, so the buffer is untouched"
+        );
+        assert!(!tab.conflict);
     }
 
     #[test]
