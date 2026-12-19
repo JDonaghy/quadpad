@@ -1,6 +1,7 @@
 //! quadpad's app skeleton: one window, a tab strip of scratchpads, VS
 //! Code keys.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -8,12 +9,15 @@ use quadraui::app::{
     Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, text, widget,
 };
 use quadraui::{
-    AppLogic, Backend, Color, FrameTree, Key, Modifiers, Reaction, Rect, StatusBarEvent,
-    StatusBarSegment, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
+    AppLogic, Backend, Color, FR_PANEL_WIDTH, FindReplaceEvent, FindReplaceField, FindReplacePanel,
+    FindReplaceToggle, FrameTree, Key, Modifiers, NamedKey, Reaction, Rect, ScreenLayout,
+    StatusBarEvent, StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent,
+    WidgetId, Workspace,
 };
-use quadraui_text::{Pos, Selections};
+use quadraui_text::{Pos, Selection, Selections};
 
 use crate::encoding::{Encoding, LineEndings};
+use crate::find;
 use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
 
 /// Shown above the tab strip when [`Scratchpad::from_restored`] had to
@@ -53,6 +57,9 @@ pub const TAB_BAR_ID: &str = "quadpad:tabs";
 
 /// Addresses the status bar shown below the editor.
 const STATUS_BAR_ID: &str = "quadpad:status-bar";
+
+/// Addresses the Ctrl+F/Ctrl+H find/replace overlay.
+const FIND_REPLACE_ID: &str = "quadpad:find-replace";
 
 /// Addresses the status bar's line-ending segment: clicking it cycles
 /// the active tab's line ending (CRLF → LF → CR → CRLF).
@@ -164,6 +171,36 @@ impl Tab {
         session
             .view(self.editor.view_id())
             .and_then(|view| session.document(view.document()))
+    }
+
+    /// [`Self::document`], mutable — for a find/replace edit
+    /// [`EditorWidget`] has no method of its own for, the same seam
+    /// [`EditorWidget::session_mut`]'s own doc points a host at.
+    fn document_mut(&mut self) -> Option<&mut quadraui_editor::Document> {
+        let view_id = self.editor.view_id();
+        let doc_id = self.editor.session().view(view_id)?.document();
+        self.editor.session_mut().document_mut(doc_id)
+    }
+
+    /// This tab's primary cursor position, for the find/replace overlay's
+    /// own search-from point.
+    fn cursor_pos(&self) -> Pos {
+        let (line, col) = self.cursor();
+        Pos::new(line, col)
+    }
+
+    /// Selects `range` and scrolls just far enough to show its start —
+    /// how the find/replace overlay highlights and moves to a match.
+    fn select_range(&mut self, start: Pos, end: Pos) {
+        let view_id = self.editor.view_id();
+        let Some(view) = self.editor.session_mut().view_mut(view_id) else {
+            return;
+        };
+        view.set_selections(Selections::single(Selection::new(start, end)));
+        let (rows, cols) = view.viewport_size();
+        let top = quadraui::behaviour::scroll::ensure_visible(view.scroll_top(), rows, start.line);
+        let left = quadraui::behaviour::scroll::ensure_visible(view.scroll_left(), cols, start.col);
+        view.set_scroll(top, left);
     }
 
     /// Keeps [`Self::line_endings`]'s per-break count matching the
@@ -477,6 +514,78 @@ impl View for Scratchpad {
     }
 }
 
+/// Ctrl+F/Ctrl+H's find/replace overlay and its live search results.
+///
+/// Lives on [`QuadpadApp`] rather than inside [`Scratchpad`]'s own
+/// [`View`] tree: [`FindReplacePanel`] is a floating primitive —
+/// `quadraui`'s own `find_replace` example composites it directly over a
+/// plain [`AppLogic`] host's `ScreenLayout`/`FrameTree`, not through the
+/// declarative `column`/`widget` tree every leaf in [`Scratchpad::view`]
+/// uses — so [`QuadpadApp::render`]/[`QuadpadApp::frame_tree`] composite
+/// it the same way, on top of whatever [`Run::render`] already painted.
+struct FindState {
+    panel: FindReplacePanel,
+    /// Whether the overlay is shown. A hidden panel paints and routes
+    /// nothing, and keeps whatever query/replacement it last had.
+    visible: bool,
+    /// Every match of [`FindReplacePanel::query`] in the active tab's
+    /// document, in reading order — recomputed by [`QuadpadApp::search`]/
+    /// [`QuadpadApp::step`] whenever the query, the case-sensitivity
+    /// toggle, or the document itself changes.
+    matches: Vec<find::Match>,
+    /// Index into [`Self::matches`] the cursor is currently parked on.
+    current: Option<usize>,
+    /// Where the cursor was when the overlay last opened (or last had
+    /// its query edited) — [`QuadpadApp::search`]'s own "search as you
+    /// type" reference point, so retyping the query always searches from
+    /// the same spot instead of drifting from wherever the previous
+    /// keystroke's match landed.
+    anchor: Pos,
+}
+
+impl FindState {
+    fn new() -> Self {
+        let mut panel = FindReplacePanel {
+            id: WidgetId::new(FIND_REPLACE_ID),
+            query: String::new(),
+            replacement: String::new(),
+            show_replace: false,
+            focus: 0,
+            cursor: 0,
+            sel_anchor: None,
+            match_info: String::new(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            preserve_case: false,
+            in_selection: false,
+            group_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+            panel_width: FR_PANEL_WIDTH,
+            replace_one_glyph: "R1".to_string(),
+            replace_all_glyph: "R*".to_string(),
+            hit_regions: Vec::new(),
+            // Only match case ships for #12 — whole word, regex and
+            // preserve case have no search engine behind them yet, so
+            // their buttons stay hidden rather than paint a control that
+            // does nothing.
+            hidden_toggles: vec![
+                FindReplaceToggle::WholeWord,
+                FindReplaceToggle::Regex,
+                FindReplaceToggle::PreserveCase,
+                FindReplaceToggle::InSelection,
+            ],
+        };
+        panel.rebuild_hit_regions();
+        Self {
+            panel,
+            visible: false,
+            matches: Vec::new(),
+            current: None,
+            anchor: Pos::new(0, 0),
+        }
+    }
+}
+
 /// `quadpad-core`'s `quadraui::AppLogic`: one window, one tab strip.
 ///
 /// Wraps [`Run`] (the adapter that turns any [`View`] into an
@@ -496,6 +605,13 @@ pub struct QuadpadApp {
     /// Tracks whether anything has changed since the last save, and how
     /// long to wait before the next one — see [`Self::tick`].
     debounce: DebounceGate,
+    /// Ctrl+F/Ctrl+H's own overlay and search state.
+    find: FindState,
+    /// The box [`Self::render`] last painted the find/replace overlay
+    /// in — [`Self::frame_tree`] reads it back since, unlike
+    /// [`Run::frame_tree`], it has no backend to recompute the overlay's
+    /// anchored rect from scratch.
+    find_rect: Cell<Rect>,
 }
 
 impl Default for QuadpadApp {
@@ -515,6 +631,8 @@ impl QuadpadApp {
             run: Run::new(Scratchpad::new()),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
+            find: FindState::new(),
+            find_rect: Cell::new(Rect::default()),
         }
     }
 
@@ -538,6 +656,8 @@ impl QuadpadApp {
             run: Run::new(scratchpad),
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
+            find: FindState::new(),
+            find_rect: Cell::new(Rect::default()),
         }
     }
 
@@ -551,6 +671,193 @@ impl QuadpadApp {
         store.save(&tabs, active, next_id);
         self.debounce.clear();
     }
+
+    /// The active editor's own placed rect, for anchoring the find/
+    /// replace overlay at its top-right corner — `()` is `Run`'s own
+    /// `AreaId`, cheap to rebuild from [`AppLogic::frame_tree`] the same
+    /// way [`Run::render`] already does for painting.
+    fn find_group_bounds(&self) -> Rect {
+        AppLogic::frame_tree(&self.run, ())
+            .find(&WidgetId::new(EDITOR_ID))
+            .map(|node| node.rect)
+            .unwrap_or_default()
+    }
+
+    /// Ctrl+F (`show_replace = false`) or Ctrl+H (`true`): shows the
+    /// overlay, selects whatever query it already had (so typing starts
+    /// fresh), gives it keyboard focus, and re-anchors the search on the
+    /// cursor's current position.
+    fn open_find(&mut self, show_replace: bool, backend: &mut dyn Backend) -> Reaction {
+        self.find.panel.show_replace = show_replace;
+        self.find.panel.focus = 0;
+        self.find.panel.cursor = self.find.panel.query.chars().count();
+        self.find.panel.sel_anchor = (!self.find.panel.query.is_empty()).then_some(0);
+        self.find.panel.rebuild_hit_regions();
+        self.find.visible = true;
+        self.find.anchor = self.run.active_tab().cursor_pos();
+        backend.set_focus(Some(self.find.panel.id));
+        self.search();
+        Reaction::Redraw
+    }
+
+    /// F3 (`forward`) / Shift+F3: steps even while the overlay is
+    /// closed, as long as it still has a query from a previous search —
+    /// Notepad's own Find Next. Opens the overlay instead of searching
+    /// blind when there's nothing to search for yet.
+    fn find_next(&mut self, forward: bool, backend: &mut dyn Backend) -> Reaction {
+        if self.find.panel.query.is_empty() {
+            return self.open_find(false, backend);
+        }
+        self.step(forward);
+        Reaction::Redraw
+    }
+
+    /// Recomputes [`FindState::matches`] from the panel's current query
+    /// and case-sensitivity against the active tab's document.
+    fn recompute_matches(&mut self) {
+        let case_sensitive = self.find.panel.case_sensitive;
+        let query = self.find.panel.query.clone();
+        self.find.matches = self
+            .run
+            .active_tab()
+            .document()
+            .map(|doc| find::find_all(doc, &query, case_sensitive))
+            .unwrap_or_default();
+    }
+
+    /// "Search as you type": recomputes every match and parks on the
+    /// nearest one at/after [`FindState::anchor`] — the position the
+    /// cursor was at when the overlay opened or the query last started
+    /// changing — wrapping to the first match past the end. Every
+    /// keystroke in the find field (and the case-sensitivity toggle)
+    /// searches from that same fixed point rather than drifting from
+    /// wherever the previous keystroke's match landed.
+    fn search(&mut self) {
+        self.recompute_matches();
+        self.find.current = find::nearest_match(&self.find.matches, self.find.anchor, true);
+        self.sync_match_info();
+        self.jump_to_current();
+    }
+
+    /// F3/Shift+F3 and the overlay's own nav buttons: advances from the
+    /// match currently selected (or [`FindState::anchor`], before any
+    /// match has been found yet) to the next/previous one, wrapping —
+    /// continuing the sequence rather than restarting it, unlike
+    /// [`Self::search`].
+    fn step(&mut self, forward: bool) {
+        let from = self
+            .find
+            .current
+            .and_then(|i| self.find.matches.get(i))
+            .map_or(self.find.anchor, |m| m.start);
+        self.recompute_matches();
+        self.find.current = find::nearest_match(&self.find.matches, from, forward);
+        self.sync_match_info();
+        self.jump_to_current();
+    }
+
+    /// Selects [`FindState::current`]'s match in the active tab and
+    /// scrolls it into view, if there is one.
+    fn jump_to_current(&mut self) {
+        if let Some(m) = self.find.current.and_then(|i| self.find.matches.get(i)) {
+            self.run.active_tab_mut().select_range(m.start, m.end);
+        }
+    }
+
+    /// Writes "N of M" / "No results" / empty into the panel's
+    /// `match_info` from [`FindState::matches`]/[`FindState::current`],
+    /// and rebuilds the panel's hit regions — its doc requires a rebuild
+    /// whenever `match_info`'s length changes the layout.
+    fn sync_match_info(&mut self) {
+        self.find.panel.match_info = match (self.find.current, self.find.matches.len()) {
+            _ if self.find.panel.query.is_empty() => String::new(),
+            (Some(i), n) => format!("{} of {}", i + 1, n),
+            (None, _) => "No results".to_string(),
+        };
+        self.find.panel.rebuild_hit_regions();
+    }
+
+    /// Replaces the current match with the replacement text, as one
+    /// undo step, then steps forward from right before it so the match
+    /// after it (shifted, if the replacement is a different length)
+    /// becomes current.
+    fn replace_current(&mut self) {
+        let Some(idx) = self.find.current else { return };
+        let Some(&m) = self.find.matches.get(idx) else {
+            return;
+        };
+        let replacement = self.find.panel.replacement.clone();
+        let tab = self.run.active_tab_mut();
+        if let Some(doc) = tab.document_mut() {
+            find::replace_one(doc, m, &replacement);
+        }
+        tab.resync_line_endings();
+        self.step(true);
+    }
+
+    /// Replaces every match with the replacement text, as a single undo
+    /// step covering the whole document.
+    fn replace_all(&mut self) {
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let replacement = self.find.panel.replacement.clone();
+        let matches = self.find.matches.clone();
+        let tab = self.run.active_tab_mut();
+        if let Some(doc) = tab.document_mut() {
+            find::replace_all(doc, &matches, &replacement);
+        }
+        tab.resync_line_endings();
+        self.step(true);
+    }
+
+    /// Applies one [`FindReplaceEvent`] the overlay reported: writes it
+    /// back onto the panel (`apply_event`'s own job), then performs
+    /// whatever search/replace side effect the event asks for.
+    fn handle_find_replace(&mut self, event: FindReplaceEvent, backend: &mut dyn Backend) {
+        self.find.panel.apply_event(&event);
+        match event {
+            FindReplaceEvent::FieldEdited {
+                field: FindReplaceField::Find,
+                ..
+            } => self.search(),
+            FindReplaceEvent::Toggled {
+                toggle: FindReplaceToggle::CaseSensitive,
+                ..
+            } => self.search(),
+            FindReplaceEvent::NextMatch => self.step(true),
+            FindReplaceEvent::PrevMatch => self.step(false),
+            FindReplaceEvent::ReplaceCurrent => self.replace_current(),
+            FindReplaceEvent::ReplaceAll => self.replace_all(),
+            FindReplaceEvent::Close => {
+                self.find.visible = false;
+                backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+            }
+            FindReplaceEvent::FieldEdited { .. } | FindReplaceEvent::Toggled { .. } => {}
+        }
+    }
+
+    /// Ctrl+F opens the overlay; Ctrl+H opens it with the replace row
+    /// shown; F3/Shift+F3 step to the next/previous match. `None` for
+    /// every other key, so the caller falls back to its normal dispatch.
+    fn find_shortcut(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        backend: &mut dyn Backend,
+    ) -> Option<Reaction> {
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        match key {
+            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'f') => {
+                Some(self.open_find(false, backend))
+            }
+            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'h') => {
+                Some(self.open_find(true, backend))
+            }
+            Key::Named(NamedKey::F(3)) => Some(self.find_next(!modifiers.shift, backend)),
+            _ => None,
+        }
+    }
 }
 
 impl AppLogic for QuadpadApp {
@@ -562,6 +869,35 @@ impl AppLogic for QuadpadApp {
 
     fn render(&self, backend: &mut dyn Backend, area: Self::AreaId) {
         AppLogic::render(&self.run, backend, area);
+        if !self.find.visible {
+            return;
+        }
+        // Painted as its own `ScreenLayout`, on top of whatever `Run`
+        // just drew — `ScreenLayout::draw` only ever paints the surfaces
+        // it's given, never clearing the rest of the frame, so this
+        // can't disturb the tab strip/editor/status bar underneath it.
+        let mut panel = self.find.panel.clone();
+        panel.group_bounds = self.find_group_bounds();
+        let rect = panel.anchored_rect(backend, panel.group_bounds);
+        self.find_rect.set(rect);
+        let mut layer = ScreenLayout::new();
+        layer.push(Surface::Widget {
+            rect,
+            widget: Box::new(panel),
+        });
+        layer.draw(backend);
+    }
+
+    fn frame_tree(&self, area: Self::AreaId) -> FrameTree {
+        let mut tree = AppLogic::frame_tree(&self.run, area);
+        if self.find.visible {
+            tree.push(
+                self.find.panel.id,
+                self.find_rect.get(),
+                Box::new(self.find.panel.clone()),
+            );
+        }
+        tree
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -573,7 +909,34 @@ impl AppLogic for QuadpadApp {
         // before the window actually closes.
         let is_window_close = matches!(event, UiEvent::WindowClose);
         let before = self.store.as_ref().map(|_| self.run.snapshot());
-        let reaction = AppLogic::handle(&mut self.run, event, backend);
+        let reaction = if let UiEvent::FindReplace(id, fr_event) = event {
+            if id == self.find.panel.id {
+                self.handle_find_replace(fr_event, backend);
+                Reaction::Redraw
+            } else {
+                AppLogic::handle(&mut self.run, UiEvent::FindReplace(id, fr_event), backend)
+            }
+        } else if let UiEvent::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+        } = event
+        {
+            match self.find_shortcut(&key, modifiers, backend) {
+                Some(reaction) => reaction,
+                None => AppLogic::handle(
+                    &mut self.run,
+                    UiEvent::KeyPressed {
+                        key,
+                        modifiers,
+                        repeat,
+                    },
+                    backend,
+                ),
+            }
+        } else {
+            AppLogic::handle(&mut self.run, event, backend)
+        };
         if restore_focus {
             backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
         }
@@ -622,10 +985,6 @@ impl AppLogic for QuadpadApp {
             Some(remaining) => reaction.merge(Reaction::RedrawAfter(remaining)),
             None => reaction,
         }
-    }
-
-    fn frame_tree(&self, area: Self::AreaId) -> FrameTree {
-        AppLogic::frame_tree(&self.run, area)
     }
 
     fn extra_tab_stops(&self, area: Self::AreaId) -> Vec<(WidgetId, Rect)> {
