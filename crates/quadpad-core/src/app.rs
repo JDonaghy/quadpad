@@ -55,6 +55,22 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Resolves `path` against the current working directory before it is
+/// ever stored in a [`Tab`] or persisted by [`persistence::Store`] — a
+/// relative command-line argument like `notes.txt` must not survive as
+/// relative, because [`Store::save`] writes it into the index verbatim
+/// and the next launch's cwd (or a restore after the index is read back)
+/// has no reason to match the one it was opened from. [`std::path::absolute`]
+/// resolves `.`/`..` lexically against the cwd without touching the
+/// filesystem, so it works for a path that doesn't exist yet and never
+/// fails on a sane cwd; an already-absolute `path` passes back through
+/// essentially unchanged. Falls back to the original `path` on the one
+/// remaining failure mode (the cwd itself is gone) rather than refusing
+/// to open the file at all.
+fn absolute_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 /// Addresses the editor widget for whichever tab is active. Every tab's
 /// `EditorWidget` is built with this same id: only the active tab's is
 /// ever placed in the view tree, so there is never a collision, and
@@ -1163,8 +1179,12 @@ impl QuadpadApp {
     /// [`crate::encoding::decode`] refuses (binary content, bad
     /// encoding) leaves the tab strip untouched, but shows a message
     /// dialog saying why, per CLAUDE.md's "a file that fails to decode
-    /// shows a clear message and is not opened".
+    /// shows a clear message and is not opened". `path` is made absolute
+    /// (see [`absolute_path`]) before anything else happens, so a
+    /// relative command-line argument or `UiEvent::OpenRequested` entry
+    /// is never the one that ends up stored on the resulting [`Tab`].
     fn open_path(&mut self, path: PathBuf, backend: &mut dyn Backend) {
+        let path = absolute_path(path);
         if let Some(index) = self.run.tab_index_for_path(&path) {
             self.run.activate(index);
             return;
@@ -1707,6 +1727,50 @@ mod tests {
         assert!(
             tui.app().debounce.is_dirty(),
             "an actual edit must still mark the debounce dirty"
+        );
+    }
+
+    #[test]
+    fn opening_a_relative_cli_argument_stores_an_absolute_path() {
+        // Same-module access to `QuadpadApp::run`/`Tab::path` (both
+        // private) lets this inspect the stored path directly, rather
+        // than only the file name a black-box screen assertion can see.
+        let cwd = std::env::current_dir().expect("current dir");
+        let fixture_dir = tempfile::Builder::new()
+            .prefix("quadpad_test_")
+            .tempdir_in(&cwd)
+            .expect("temp dir under cwd");
+        let absolute = fixture_dir.path().join("relative_arg.txt");
+        std::fs::write(&absolute, "opened via a relative argument").expect("write fixture");
+        let relative = absolute
+            .strip_prefix(&cwd)
+            .expect("fixture lives under cwd")
+            .to_path_buf();
+        assert!(
+            relative.is_relative(),
+            "test setup must hand `with_cli_args` a relative path"
+        );
+
+        let app = QuadpadApp::new().with_cli_args(vec![relative]);
+        let tui = quadraui::tui::testing::TuiDriver::new(app, 20, 5);
+        let stored = tui
+            .app()
+            .run
+            .active_tab()
+            .path
+            .clone()
+            .expect("the CLI argument should have opened a file-backed tab");
+        assert!(
+            stored.is_absolute(),
+            "a relative command-line argument must be resolved to an absolute \
+             path before it is ever stored on a tab, so a later save to the \
+             same `Store` persists it in a form that still resolves after a \
+             launch from a different cwd: {stored:?}"
+        );
+        assert_eq!(
+            stored, absolute,
+            "the resolved path should name the exact fixture the relative \
+             argument pointed at"
         );
     }
 }

@@ -1,5 +1,5 @@
-//! Black-box test for issue #9: a command-line file argument opens
-//! alongside the restored tabs, and delivering `UiEvent::OpenRequested`
+//! Black-box test: a command-line file argument opens alongside the
+//! restored tabs, and delivering `UiEvent::OpenRequested`
 //! (how a second launch's `argv` reaches a running instance — GTK's
 //! `connect_open`/Win's `WM_COPYDATA` forwarding, both decoded through
 //! `quadraui::event::classify_open_args`) opens or activates a tab the
