@@ -16,7 +16,7 @@ use quadraui::{
     Workspace,
 };
 use quadraui_editor::{UndoKind, VsCodeKeymap};
-use quadraui_text::{Pos, Selection, Selections};
+use quadraui_text::{Edit, Pos, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
@@ -114,6 +114,19 @@ const STATUS_BG: Color = Color::rgb(0, 90, 158);
 /// The label every scratchpad tab shows. Ctrl+N opens an unnamed
 /// scratchpad, and there is no save flow yet to give one a real name.
 const UNTITLED: &str = "Untitled";
+
+/// Ctrl+Plus/Ctrl+Minus's step size, in points, for
+/// [`QuadpadApp::apply_zoom`].
+const ZOOM_STEP_PT: f32 = 1.0;
+
+/// [`QuadpadApp::apply_zoom`]'s floor — small enough to still read as
+/// "zoomed out", never all the way to an unreadable sliver.
+const ZOOM_MIN_PT: f32 = 6.0;
+
+/// [`QuadpadApp::apply_zoom`]'s ceiling — generous, but not so large a
+/// repeated Ctrl+Plus could grow the font past what any real window
+/// could usefully show a line of.
+const ZOOM_MAX_PT: f32 = 96.0;
 
 /// One scratchpad tab's own editing session, independent of every other
 /// tab's.
@@ -384,6 +397,29 @@ impl Tab {
         let top = quadraui::behaviour::scroll::ensure_visible(view.scroll_top(), rows, start.line);
         let left = quadraui::behaviour::scroll::ensure_visible(view.scroll_left(), cols, start.col);
         view.set_scroll(top, left);
+    }
+
+    /// F5's "insert date/time" (#13): inserts `text` at the cursor as
+    /// one undo step (a single [`Edit::insert`] already commits as one,
+    /// unlike [`find::replace_all`]'s multi-edit group), then moves the
+    /// cursor to just past it — `text` is never multi-line here (a
+    /// timestamp has no newline), so only the column moves. A no-op if
+    /// the insert itself fails (e.g. [`Self::document_mut`] somehow
+    /// finds nothing to edit).
+    fn insert_text_at_cursor(&mut self, text: &str) {
+        let pos = self.cursor_pos();
+        let Some(doc) = self.document_mut() else {
+            return;
+        };
+        if doc.apply(Edit::insert(pos, text)).is_err() {
+            return;
+        }
+        let chars = text.chars().count();
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::cursor(Pos::new(pos.line, pos.col + chars)));
+        }
+        self.resync_line_endings();
     }
 
     /// Keeps [`Self::line_endings`]'s per-break count matching the
@@ -765,13 +801,16 @@ impl Scratchpad {
     /// (the cursor position) last, so a narrow window drops the encoding
     /// and line-ending segments before ever touching `Ln`/`Col` —
     /// encoding, the (clickable) line-ending summary, and `Ln N, Col M`.
+    ///
+    /// While Ctrl+G's built-in `:` command line is open (see
+    /// [`QuadpadApp::goto_line_shortcut`]), the right side shows its
+    /// glyph plus whatever has been typed so far instead — the same
+    /// full-replacement `examples/common/editor_widget.rs` itself uses
+    /// for `EditorWidget::prompt_kind`/`prompt_input`, since the prompt
+    /// and the cursor position are never both relevant at once (the
+    /// prompt hasn't moved the cursor yet).
     fn status_bar_node(&self) -> Node<ScratchpadMsg> {
         let tab = self.active_tab();
-        let pos = tab
-            .editor
-            .selections()
-            .map(|s| s.primary().head)
-            .unwrap_or_default();
         let segment = |text: String, action_id: Option<WidgetId>| StatusBarSegment {
             text,
             fg: STATUS_FG,
@@ -779,16 +818,28 @@ impl Scratchpad {
             bold: false,
             action_id,
         };
-        status_bar(
-            [segment(format!(" {} ", self.keymap_display_name()), None)],
-            [
+        let right = if let (Some(kind), Some(input)) =
+            (tab.editor.prompt_kind(), tab.editor.prompt_input())
+        {
+            vec![segment(format!(" {}{input} ", kind.glyph()), None)]
+        } else {
+            let pos = tab
+                .editor
+                .selections()
+                .map(|s| s.primary().head)
+                .unwrap_or_default();
+            vec![
                 segment(format!(" {} ", tab.encoding.label()), None),
                 segment(
                     format!(" {} ", tab.line_endings.summary().label()),
                     Some(WidgetId::new(LINE_ENDING_ACTION_ID)),
                 ),
                 segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
-            ],
+            ]
+        };
+        status_bar(
+            [segment(format!(" {} ", self.keymap_display_name()), None)],
+            right,
         )
         .id(STATUS_BAR_ID)
         .on(|id, event| match event {
@@ -957,6 +1008,11 @@ pub struct QuadpadApp {
     /// [`Backend`] exists to show an open-failure dialog through. Empty
     /// once `setup` has run.
     cli_open: Vec<PathBuf>,
+    /// Ctrl+Plus/Ctrl+Minus/Ctrl+0's zoom level, in [`ZOOM_STEP_PT`]
+    /// steps away from the backend's own default editor font size — see
+    /// [`Self::apply_zoom`]. `0` is that default, matching Ctrl+0's
+    /// reset.
+    zoom_steps: i32,
 }
 
 impl Default for QuadpadApp {
@@ -979,6 +1035,7 @@ impl QuadpadApp {
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
             cli_open: Vec::new(),
+            zoom_steps: 0,
         }
     }
 
@@ -1005,6 +1062,7 @@ impl QuadpadApp {
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
             cli_open: Vec::new(),
+            zoom_steps: 0,
         }
     }
 
@@ -1289,6 +1347,90 @@ impl QuadpadApp {
         }
     }
 
+    /// Ctrl+G (#13): opens the active tab's built-in `:` command line —
+    /// [`quadraui::app::EditorWidget::open_command_line`] — rather than a
+    /// bespoke dialog: a bare line number there
+    /// ([`quadraui_editor::ex::BuiltinSet::GOTO_LINE`], on by default)
+    /// already moves the cursor to it in one submit, and `EditorWidget`
+    /// itself closes the prompt and applies the jump — nothing left for
+    /// this crate to do once it's open. [`Scratchpad::status_bar_node`]
+    /// shows the prompt's own glyph and typed-so-far text while it's
+    /// open, in place of the usual `Ln N, Col M`. `None` for every other
+    /// key, matching [`Self::find_shortcut`]/[`Self::file_shortcut`]'s
+    /// shape, though unlike them this needs no [`Backend`] — opening the
+    /// prompt is the already-focused [`quadraui::app::EditorWidget`]'s
+    /// own state, not a new widget to focus.
+    fn goto_line_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        match key {
+            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'g') => {
+                self.run.active_tab_mut().editor.open_command_line();
+                Some(Reaction::Redraw)
+            }
+            _ => None,
+        }
+    }
+
+    /// F5 (#13): inserts the current local date and time at the cursor,
+    /// as one undo step — Notepad's own F5, which fires on its own with
+    /// no modifier.
+    fn datetime_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
+        if modifiers != Modifiers::default() || !matches!(key, Key::Named(NamedKey::F(5))) {
+            return None;
+        }
+        let text = jiff::ZonedDateTime::now()
+            .strftime("%I:%M %p %m/%d/%Y")
+            .to_string();
+        self.run.active_tab_mut().insert_text_at_cursor(&text);
+        Some(Reaction::Redraw)
+    }
+
+    /// Ctrl+Plus/Ctrl+Minus/Ctrl+0 (#13): steps [`Self::zoom_steps`] and
+    /// re-applies it — see [`Self::apply_zoom`]. `=`/`+` share a key on
+    /// every keyboard this binds against (US layout's `+` is Shift+`=`,
+    /// and other layouts vary too), so both chars zoom in; likewise
+    /// `-`/`_` both zoom out. `None` for every other key.
+    fn zoom_shortcut(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        backend: &mut dyn Backend,
+    ) -> Option<Reaction> {
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        if !ctrl {
+            return None;
+        }
+        match key {
+            Key::Char('=') | Key::Char('+') => self.zoom_steps += 1,
+            Key::Char('-') | Key::Char('_') => self.zoom_steps -= 1,
+            Key::Char('0') => self.zoom_steps = 0,
+            _ => return None,
+        }
+        self.apply_zoom(backend);
+        Some(Reaction::Redraw)
+    }
+
+    /// Applies [`Self::zoom_steps`] on top of `backend`'s own default
+    /// editor font size, through
+    /// [`quadraui::Backend::set_editor_font`] — the seam that trait's own
+    /// doc names for exactly this ("a zoom-in keybinding"). Re-reads
+    /// [`quadraui::Backend::default_fonts`] fresh each call rather than
+    /// caching it: that doc promises a static per-backend answer, so
+    /// re-reading costs nothing and needs no field of its own to go
+    /// stale. A no-op on a backend with no font concept at all (TUI's
+    /// `editor_family` comes back empty) — `set_editor_font`'s own
+    /// default body is already a no-op there, but skipping the call
+    /// avoids handing it a meaningless empty family name.
+    fn apply_zoom(&mut self, backend: &mut dyn Backend) {
+        let defaults = backend.default_fonts();
+        if defaults.editor_family.is_empty() {
+            return;
+        }
+        let size = (defaults.editor_size_pt + self.zoom_steps as f32 * ZOOM_STEP_PT)
+            .clamp(ZOOM_MIN_PT, ZOOM_MAX_PT);
+        backend.set_editor_font(&defaults.editor_family, size);
+    }
+
     /// Ctrl+O: shows a file-open dialog and, if a path was chosen, hands
     /// it to [`Self::open_path`]. A cancelled dialog leaves the tab
     /// strip untouched with no message.
@@ -1427,6 +1569,15 @@ impl AppLogic for QuadpadApp {
 
     fn setup(&mut self, backend: &mut dyn Backend) {
         backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+        // Establishes the real zoom-reset baseline [`Self::apply_zoom`]
+        // computes from: `quadraui::Backend::set_editor_font`'s own doc
+        // calls for exactly this ("call once from setup() for a static
+        // font"), and skipping it would leave painting on whatever
+        // `quadraui::Backend::default_fonts` promises is only a
+        // *documented* convention, not already applied — `GtkBackend`,
+        // for one, boots with its own internal placeholder size until a
+        // host calls this.
+        self.apply_zoom(backend);
         // `quadpad file.txt`'s argument, queued by `with_cli_args`
         // before this app was handed to its runner — opened directly
         // rather than waiting for a `UiEvent::OpenRequested` a backend
@@ -1496,6 +1647,9 @@ impl AppLogic for QuadpadApp {
             match self
                 .file_shortcut(&key, modifiers, backend)
                 .or_else(|| self.find_shortcut(&key, modifiers, backend))
+                .or_else(|| self.zoom_shortcut(&key, modifiers, backend))
+                .or_else(|| self.goto_line_shortcut(&key, modifiers))
+                .or_else(|| self.datetime_shortcut(&key, modifiers))
             {
                 Some(reaction) => reaction,
                 None => AppLogic::handle(
