@@ -62,6 +62,11 @@ pub(crate) struct PendingTab {
     /// The file this tab is backed by, if it was opened (or saved to)
     /// one — `None` for a plain scratchpad.
     pub path: Option<PathBuf>,
+    /// Whether this tab had unsaved edits as of this save — carried
+    /// through so a restore after this snapshot can tell a modified
+    /// file-backed tab apart from a clean one even though undo history
+    /// itself is never restored (see [`RestoredTab::modified`]).
+    pub modified: bool,
 }
 
 /// One tab [`Store::load`] restored.
@@ -78,6 +83,12 @@ pub(crate) struct RestoredTab {
     /// tab's own text (this module's own saved buffer copy, never the
     /// live file) stays intact either way.
     pub missing: bool,
+    /// Whether this tab still had unsaved edits when it was last saved
+    /// — [`crate::app::Tab::from_restored`] carries this straight into
+    /// its own modified marker, since the freshly restored document has
+    /// no undo tree of its own yet to show that the text here and the
+    /// file at `path` (if any) have actually diverged.
+    pub modified: bool,
 }
 
 /// What [`Store::load`] found on disk.
@@ -217,6 +228,10 @@ impl Store {
                         // field already takes on this path.
                         path: None,
                         missing: false,
+                        // No index to read the modified flag back from
+                        // either — a buffer recovered this way always
+                        // restores as clean, same fallback.
+                        modified: false,
                     })
             })
             .collect();
@@ -418,6 +433,13 @@ struct PersistedTab {
     /// opened from, or saved to, a real file.
     #[serde(default)]
     path: Option<PathBuf>,
+    /// See [`RestoredTab::modified`]. Defaults to `false` reading an
+    /// index written before this field existed — the same
+    /// backward-compatible shape `path` above already takes, since
+    /// there is nothing to recover for a tab an older build never
+    /// tracked this for.
+    #[serde(default)]
+    modified: bool,
 }
 
 impl PersistedTab {
@@ -437,6 +459,7 @@ impl PersistedTab {
             scroll_top: tab.scroll.0,
             scroll_left: tab.scroll.1,
             path: tab.path.clone(),
+            modified: tab.modified,
         }
     }
 
@@ -460,6 +483,7 @@ impl PersistedTab {
             scroll: (self.scroll_top, self.scroll_left),
             path: self.path,
             missing: false,
+            modified: self.modified,
         }
     }
 }
@@ -511,6 +535,7 @@ mod tests {
             cursor: (1, 2),
             scroll: (3, 4),
             path: None,
+            modified: false,
         }
     }
 
@@ -660,6 +685,22 @@ mod tests {
             "the file is gone, so this is missing"
         );
         assert_eq!(loaded.tabs[0].text, "edited but never saved to disk");
+    }
+
+    #[test]
+    fn save_then_load_round_trips_a_tabs_modified_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut tab = pending(0, "unsaved edit");
+        tab.modified = true;
+        store.save(&[tab], 0, 1);
+
+        let loaded = store.load();
+        assert!(
+            loaded.tabs[0].modified,
+            "a modified tab's flag must round-trip so a restore can tell it \
+             apart from a clean one with no undo tree to show that"
+        );
     }
 
     #[test]

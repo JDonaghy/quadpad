@@ -9,11 +9,13 @@ use quadraui::app::{
     Command, EditorInput, EditorWidget, Node, Run, View, column, status_bar, text, widget,
 };
 use quadraui::{
-    AppLogic, Backend, Color, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent,
-    FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree, Key, Modifiers, NamedKey,
-    Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabBar, TabBarEvent,
-    TabBarGlyphs, TabItem, UiEvent, WidgetId, Workspace,
+    AppLogic, Backend, Color, DialogSeverity, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent,
+    FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree, Key, MessageDialogButton,
+    MessageDialogOptions, Modifiers, NamedKey, Reaction, Rect, ScreenLayout, StatusBarEvent,
+    StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, UiEvent, WidgetId,
+    Workspace,
 };
+use quadraui_editor::{UndoKind, VsCodeKeymap};
 use quadraui_text::{Pos, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
@@ -102,17 +104,54 @@ struct Tab {
     /// successfully (see [`Self::mark_saved`]), which writes the file
     /// back into existence at that same path.
     missing: bool,
+    /// The document's own undo-tree position (see
+    /// [`quadraui_editor::Document::undo_tree_current_id`]) as of the
+    /// last successful save — [`Self::is_modified`]'s clean point.
+    /// Normalised against `None` (no edit has ever committed, so there
+    /// is no tree yet) comparing equal to `Some(0)` (the tree's root),
+    /// since both represent this tab's content before its first edit:
+    /// a tab saved before ever being edited, then edited and undone all
+    /// the way back, is clean again either way.
+    saved_node_id: Option<usize>,
+    /// Set from a restored tab's persisted modified flag (see
+    /// [`persistence::RestoredTab::modified`]) when there is no undo
+    /// tree at all yet to compare [`Self::saved_node_id`] against —
+    /// restoring undo history is out of scope, so a tab whose text
+    /// differed from its file when the app last closed has nothing in
+    /// [`Self::document`] to show that. Cleared by the next successful
+    /// [`Self::mark_saved`].
+    restored_dirty: bool,
+}
+
+/// A fresh `VS Code`-keymap editor session on `text`, with
+/// [`UndoKind::Tree`] rather than [`EditorWidget::vscode`]'s own
+/// [`UndoKind::Linear`] default: `Ctrl+Z`/`Ctrl+Y` behave identically
+/// either way (both just step [`quadraui_editor::Document::undo`]/
+/// [`redo`](quadraui_editor::Document::redo)), but only the tree backend
+/// keeps every node — including ones a later edit abandons — reachable
+/// by a stable id, which is what lets [`Tab::is_modified`] compare the
+/// document's position across a save without [`Tab::mark_saved`] ever
+/// having to clear undo history to fake a clean state.
+fn new_editor(text: &str) -> EditorWidget {
+    EditorWidget::new_with_undo_kind(
+        EDITOR_ID,
+        text,
+        Box::new(VsCodeKeymap::new(Default::default())),
+        UndoKind::Tree,
+    )
 }
 
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
             id,
-            editor: EditorWidget::vscode(EDITOR_ID, ""),
+            editor: new_editor(""),
             encoding: Encoding::Utf8,
             line_endings: LineEndings::new_for_platform(),
             path: None,
             missing: false,
+            saved_node_id: None,
+            restored_dirty: false,
         }
     }
 
@@ -123,11 +162,13 @@ impl Tab {
     fn from_opened(id: u64, path: PathBuf, decoded: DecodedText) -> Self {
         Self {
             id,
-            editor: EditorWidget::vscode(EDITOR_ID, &decoded.text),
+            editor: new_editor(&decoded.text),
             encoding: decoded.encoding,
             line_endings: decoded.endings,
             path: Some(path),
             missing: false,
+            saved_node_id: None,
+            restored_dirty: false,
         }
     }
 
@@ -136,15 +177,20 @@ impl Tab {
     /// [`Self::new`]'s empty document, it starts with no undo history —
     /// restoring that is explicitly out of scope), then its cursor and
     /// scroll position put back, both clamped to the restored text in
-    /// case it shrank somehow between saves.
+    /// case it shrank somehow between saves. [`Self::restored_dirty`]
+    /// carries over whether this tab still had unsaved edits when the
+    /// app last closed, since the fresh document here has no undo tree
+    /// of its own to show that.
     fn from_restored(restored: persistence::RestoredTab) -> Self {
         let mut tab = Self {
             id: restored.id,
-            editor: EditorWidget::vscode(EDITOR_ID, &restored.text),
+            editor: new_editor(&restored.text),
             encoding: restored.encoding,
             line_endings: restored.line_endings,
             path: restored.path,
             missing: restored.missing,
+            saved_node_id: None,
+            restored_dirty: restored.modified,
         };
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
@@ -187,12 +233,22 @@ impl Tab {
             .unwrap_or((0, 0))
     }
 
-    /// Whether this tab's document has unsaved edits, for the tab strip's
-    /// modified marker: true from the first edit until undone back to
-    /// the tab's opening state. [`quadraui_editor::Document::can_undo`]
-    /// is exactly that — no undo history means no edit has stuck.
+    /// Whether this tab has unsaved edits, for the tab strip's modified
+    /// marker and [`Scratchpad::close_tab`]'s refusal to discard one:
+    /// true from the first edit since the last save until undone all
+    /// the way back to it — comparing the document's own undo-tree
+    /// position to [`Self::saved_node_id`] (see its doc for the `None`/
+    /// `Some(0)` normalisation) rather than
+    /// [`quadraui_editor::Document::can_undo`], which only ever answers
+    /// "since this tab opened", not "since it was last saved".
+    /// [`Self::restored_dirty`] overrides this when there's no tree yet
+    /// to compare at all.
     fn is_modified(&self) -> bool {
-        self.document().is_some_and(|doc| doc.can_undo())
+        if self.restored_dirty {
+            return true;
+        }
+        let current = self.document().and_then(|doc| doc.undo_tree_current_id());
+        current.unwrap_or(0) != self.saved_node_id.unwrap_or(0)
     }
 
     /// The active document behind this tab's single view, if the session
@@ -277,19 +333,18 @@ impl Tab {
 
     /// Ctrl+S/Ctrl+Shift+S, once the bytes are actually on disk at
     /// `path`: records it as this tab's file (so the next Ctrl+S has
-    /// somewhere to go with no dialog), clears the modified marker by
-    /// clearing undo history — the same "no history" starting point
-    /// [`Self::new`]/[`Self::from_opened`] give a tab that was never
-    /// edited, which is indistinguishable from "every edit so far is
-    /// now safely on disk" for [`Self::is_modified`]'s purposes — and
-    /// clears [`Self::missing`], since a save just wrote the file back
-    /// into existence at that same path.
+    /// somewhere to go with no dialog), clears [`Self::restored_dirty`]
+    /// and records the document's current undo-tree position as the new
+    /// clean point for [`Self::is_modified`] — never touching undo
+    /// history itself, so everything typed before this save stays
+    /// undoable after it, unlike clearing it to fake a clean state would
+    /// — and clears [`Self::missing`], since a save just wrote the file
+    /// back into existence at that same path.
     fn mark_saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.missing = false;
-        if let Some(doc) = self.document_mut() {
-            doc.clear_undo_history();
-        }
+        self.restored_dirty = false;
+        self.saved_node_id = self.document().and_then(|doc| doc.undo_tree_current_id());
     }
 }
 
@@ -375,6 +430,7 @@ impl Scratchpad {
                 cursor: tab.cursor(),
                 scroll: tab.scroll(),
                 path: tab.path.clone(),
+                modified: tab.is_modified(),
             })
             .collect();
         (tabs, self.active, self.next_id)
@@ -1036,9 +1092,11 @@ impl QuadpadApp {
     /// Ctrl+O: shows a file-open dialog and, if a path was chosen, reads
     /// and decodes it (through [`persistence::read_file`]/
     /// [`crate::encoding::decode`]) and opens it in a new tab. A
-    /// cancelled dialog, an unreadable file, or one [`crate::encoding::decode`]
-    /// refuses (binary content, bad encoding) all leave the tab strip
-    /// untouched — there is no error dialog yet to report why.
+    /// cancelled dialog leaves the tab strip untouched with no message;
+    /// an unreadable file or one [`crate::encoding::decode`] refuses
+    /// (binary content, bad encoding) leaves it untouched too, but shows
+    /// a message dialog saying why, per CLAUDE.md's "a file that fails
+    /// to decode shows a clear message and is not opened".
     fn open_file(&mut self, backend: &mut dyn Backend) -> Reaction {
         let Some(path) = backend
             .services()
@@ -1046,10 +1104,24 @@ impl QuadpadApp {
         else {
             return Reaction::Redraw;
         };
-        if let Ok(bytes) = persistence::read_file(&path)
-            && let Ok(decoded) = crate::encoding::decode(&bytes)
-        {
-            self.run.open_file_tab(path, decoded);
+        let bytes = match persistence::read_file(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                show_error_dialog(
+                    backend,
+                    "Can't open file",
+                    format!("{} couldn't be opened: {err}", path.display()),
+                );
+                return Reaction::Redraw;
+            }
+        };
+        match crate::encoding::decode(&bytes) {
+            Ok(decoded) => self.run.open_file_tab(path, decoded),
+            Err(err) => show_error_dialog(
+                backend,
+                "Can't open file",
+                format!("{} couldn't be opened: {err}", path.display()),
+            ),
         }
         Reaction::Redraw
     }
@@ -1060,7 +1132,7 @@ impl QuadpadApp {
     fn save_active(&mut self, backend: &mut dyn Backend) -> Reaction {
         match self.run.active_tab().path.clone() {
             Some(path) => {
-                self.write_active_to(path);
+                self.write_active_to(backend, path);
                 Reaction::Redraw
             }
             None => self.save_active_as(backend),
@@ -1084,22 +1156,50 @@ impl QuadpadApp {
             ..Default::default()
         };
         if let Some(path) = backend.services().show_file_save_dialog(opts) {
-            self.write_active_to(path);
+            self.write_active_to(backend, path);
         }
         Reaction::Redraw
     }
 
     /// [`Self::save_active`]/[`Self::save_active_as`]'s shared write: a
-    /// failed write (parent directory gone, permissions) leaves the tab's
-    /// own state untouched rather than claiming a save that didn't
-    /// happen — same best-effort shape [`persistence::Store::save`]
-    /// already takes for the debounced buffer writes.
-    fn write_active_to(&mut self, path: PathBuf) {
+    /// failed write (parent directory gone, permissions) leaves the
+    /// tab's own state untouched rather than claiming a save that
+    /// didn't happen, and shows a message dialog so the user isn't left
+    /// guessing why Ctrl+S did nothing.
+    fn write_active_to(&mut self, backend: &mut dyn Backend, path: PathBuf) {
         let bytes = self.run.active_tab().encode_bytes();
-        if persistence::save_file(&path, &bytes).is_ok() {
-            self.run.active_tab_mut().mark_saved(path);
+        match persistence::save_file(&path, &bytes) {
+            Ok(()) => self.run.active_tab_mut().mark_saved(path),
+            Err(err) => show_error_dialog(
+                backend,
+                "Can't save file",
+                format!("{} couldn't be saved: {err}", path.display()),
+            ),
         }
     }
+}
+
+/// Shows a modal "OK"-only alert through [`quadraui`]'s native
+/// [`quadraui::PlatformServices::show_message_dialog`] — what
+/// [`QuadpadApp::open_file`]/[`QuadpadApp::write_active_to`] report an
+/// open or save failure through, per CLAUDE.md's "shows a clear
+/// message" requirement. A free function rather than a method: it reads
+/// nothing off `QuadpadApp` itself, only the backend it's handed.
+fn show_error_dialog(backend: &mut dyn Backend, title: &str, body: String) {
+    backend
+        .services()
+        .show_message_dialog(MessageDialogOptions {
+            title: title.to_string(),
+            body,
+            buttons: vec![MessageDialogButton {
+                id: WidgetId::new("quadpad:dialog:ok"),
+                label: "OK".to_string(),
+                is_default: true,
+                is_cancel: true,
+                spec: None,
+            }],
+            severity: Some(DialogSeverity::Error),
+        });
 }
 
 impl AppLogic for QuadpadApp {
@@ -1287,6 +1387,109 @@ mod tests {
         assert!(!tab.is_modified(), "a save clears the modified marker");
         assert!(!tab.missing, "a save writes the file back into existence");
         assert_eq!(tab.path.as_deref(), Some(Path::new("/tmp/saved.txt")));
+    }
+
+    /// Ctrl+Z (undo) for `tab` — a free helper rather than literal
+    /// `Key::Char('z')`/`Modifiers { ctrl: true, .. }` repeated at every
+    /// call site below.
+    fn ctrl_z(tab: &mut Tab) {
+        tab.editor.update(EditorInput::key(
+            Key::Char('z'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+    }
+
+    #[test]
+    fn a_save_does_not_clear_undo_history() {
+        let mut tab = Tab::new(0);
+        tab.editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert_eq!(tab.editor.text(), "x");
+
+        tab.mark_saved(PathBuf::from("/tmp/saved.txt"));
+        assert!(!tab.is_modified(), "a save clears the modified marker");
+
+        ctrl_z(&mut tab);
+        assert_eq!(
+            tab.editor.text(),
+            "",
+            "undo must still reach back past a save, unlike clearing undo \
+             history on every save would allow"
+        );
+    }
+
+    #[test]
+    fn undoing_past_a_save_point_reports_modified_again() {
+        let mut tab = Tab::new(0);
+        tab.editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        tab.mark_saved(PathBuf::from("/tmp/saved.txt"));
+        assert!(!tab.is_modified());
+
+        ctrl_z(&mut tab);
+        assert!(
+            tab.is_modified(),
+            "undoing past the save point means the live text no longer \
+             matches what was last written to disk"
+        );
+    }
+
+    #[test]
+    fn a_restored_tabs_persisted_modified_flag_survives_with_no_undo_tree() {
+        let restored = persistence::RestoredTab {
+            id: 0,
+            text: "unsaved edit".to_string(),
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings::new_for_platform(),
+            cursor: (0, 0),
+            scroll: (0, 0),
+            path: Some(PathBuf::from("/tmp/restored.txt")),
+            missing: false,
+            modified: true,
+        };
+        let mut tab = Tab::from_restored(restored);
+        assert!(
+            tab.is_modified(),
+            "a restored tab's persisted modified flag must report dirty even \
+             though its freshly built document has no undo tree to show that"
+        );
+
+        tab.mark_saved(PathBuf::from("/tmp/restored.txt"));
+        assert!(
+            !tab.is_modified(),
+            "saving the restored edit clears the modified marker"
+        );
+    }
+
+    #[test]
+    fn a_restored_modified_tab_refuses_to_close() {
+        let restored = persistence::RestoredTab {
+            id: 0,
+            text: "unsaved edit".to_string(),
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings::new_for_platform(),
+            cursor: (0, 0),
+            scroll: (0, 0),
+            path: Some(PathBuf::from("/tmp/restored.txt")),
+            missing: false,
+            modified: true,
+        };
+        let mut pad = Scratchpad::from_restored(Loaded {
+            tabs: vec![restored],
+            active: 0,
+            next_id: 1,
+            index_recovered: false,
+        });
+        pad.open_tab(); // a second, clean tab — closing the last tab is refused regardless.
+        assert!(
+            !pad.close_tab(0),
+            "a restored tab with unsaved edits must refuse to close, the same \
+             as a modified tab edited live this run"
+        );
+        assert_eq!(pad.tabs.len(), 2);
     }
 
     #[test]
