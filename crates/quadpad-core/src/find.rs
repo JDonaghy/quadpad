@@ -1,12 +1,19 @@
-//! Plain substring search over a `quadraui_editor::Document`, for the
-//! Ctrl+F/Ctrl+H find/replace overlay in [`crate::app`].
+//! Literal, case-toggleable find/replace over a `quadraui_editor::Document`,
+//! for the Ctrl+F/Ctrl+H overlay in [`crate::app`].
 //!
-//! Matching is literal — no regex, no whole-word — which is all the
-//! `FindReplacePanel` primitive this crate wires up asks for today (the
-//! panel hides its regex/whole-word toggles). `case_sensitive` compares
-//! characters as typed; otherwise it folds ASCII case on both sides.
+//! The search itself is `quadraui_editor::line_matches` — the same
+//! `quadraui-vim` regex engine `/`/`?`/`:s` use — rather than a
+//! hand-rolled substring scan: [`find_all`] builds a `\V`-prefixed
+//! ("very nomagic": only `\` stays special) vim pattern out of the
+//! literal query, with `\c`/`\C` picking case-insensitive/-sensitive
+//! regardless of any `'ignorecase'` default, and lets that engine do the
+//! matching. `FindReplacePanel`'s regex/whole-word toggles stay hidden
+//! (`crate::app::FindState::new`) since there's no UI for them yet, not
+//! because the underlying search can't do more than literal text.
+//! `case_sensitive` off folds Unicode case (the `regex` crate's own
+//! `(?i)`), not just ASCII.
 
-use quadraui_editor::Document;
+use quadraui_editor::{Document, line_matches};
 use quadraui_text::{Edit, Pos, Range};
 
 /// One match of a find query, as the half-open `[start, end)` character
@@ -18,41 +25,46 @@ pub struct Match {
     pub end: Pos,
 }
 
+/// Builds the `\V`-prefixed vim pattern that makes `query` match
+/// literally — `\V` ("very nomagic") leaves every character but `\`
+/// alone, so only a backslash in the query itself needs escaping — with
+/// `\c`/`\C` forcing case-insensitive/-sensitive regardless of any
+/// `'ignorecase'` default the engine would otherwise consult.
+fn literal_pattern(query: &str, case_sensitive: bool) -> String {
+    let mut pattern = String::with_capacity(query.len() + 4);
+    pattern.push_str(if case_sensitive { "\\V\\C" } else { "\\V\\c" });
+    for c in query.chars() {
+        if c == '\\' {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Byte offset `byte` into `text`, as a character column — `line_matches`
+/// reports byte spans; [`Match`] (like every other position in this
+/// crate) is character-based.
+fn byte_to_char_col(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
 /// Every match of `query` in `doc`, in reading order (line, then
 /// column). Empty for an empty query or a document with no match.
 pub fn find_all(doc: &Document, query: &str, case_sensitive: bool) -> Vec<Match> {
-    let needle: Vec<char> = query.chars().collect();
-    if needle.is_empty() {
+    if query.is_empty() {
         return Vec::new();
     }
+    let pattern = literal_pattern(query, case_sensitive);
     let mut matches = Vec::new();
     for line in 0..doc.line_count() {
         let Some(raw) = doc.line(line) else { continue };
-        let text: Vec<char> = raw.trim_end_matches(['\n', '\r']).chars().collect();
-        if needle.len() > text.len() {
-            continue;
-        }
-        let mut col = 0;
-        while col + needle.len() <= text.len() {
-            let found = text[col..col + needle.len()]
-                .iter()
-                .zip(needle.iter())
-                .all(|(&a, &b)| {
-                    if case_sensitive {
-                        a == b
-                    } else {
-                        a.eq_ignore_ascii_case(&b)
-                    }
-                });
-            if found {
-                matches.push(Match {
-                    start: Pos::new(line, col),
-                    end: Pos::new(line, col + needle.len()),
-                });
-                col += needle.len();
-            } else {
-                col += 1;
-            }
+        let text = raw.trim_end_matches(['\n', '\r']);
+        for (start, end) in line_matches(doc, line, &pattern) {
+            matches.push(Match {
+                start: Pos::new(line, byte_to_char_col(text, start)),
+                end: Pos::new(line, byte_to_char_col(text, end)),
+            });
         }
     }
     matches
@@ -85,18 +97,24 @@ pub fn replace_one(doc: &mut Document, m: Match, replacement: &str) {
 /// Replaces every match in `matches` with `replacement`, as a single
 /// undo step covering every edit. Processes them in reverse reading
 /// order, so replacing one never shifts the still-pending position of
-/// an earlier one on the same line. Returns how many were replaced.
+/// an earlier one on the same line. Returns how many were actually
+/// replaced — a match whose delete fails (e.g. a range the caller never
+/// re-validated against the live document) is skipped outright rather
+/// than still getting `replacement` inserted over whatever is there.
 pub fn replace_all(doc: &mut Document, matches: &[Match], replacement: &str) -> usize {
     if matches.is_empty() {
         return 0;
     }
     doc.begin_undo_group();
+    let mut replaced = 0;
     for m in matches.iter().rev() {
-        let _ = doc.apply(Edit::delete(Range::new(m.start, m.end)));
-        let _ = doc.apply(Edit::insert(m.start, replacement));
+        if doc.apply(Edit::delete(Range::new(m.start, m.end))).is_ok() {
+            let _ = doc.apply(Edit::insert(m.start, replacement));
+            replaced += 1;
+        }
     }
     doc.end_undo_group();
-    matches.len()
+    replaced
 }
 
 #[cfg(test)]
@@ -111,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn find_all_finds_every_overlapping_free_match_in_reading_order() {
+    fn find_all_finds_every_non_overlapping_match_in_reading_order() {
         let doc = Document::from_text("foo bar foo baz foo", UndoKind::Linear);
         let matches = find_all(&doc, "foo", true);
         assert_eq!(
@@ -175,6 +193,49 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.text(), "foo bar foo");
         assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn replace_all_skips_a_match_whose_delete_fails_rather_than_inserting_anyway() {
+        let mut doc = Document::from_text("foo", UndoKind::Linear);
+        // Out of bounds for a one-line document — `Edit::delete` errors,
+        // so the insert half must never run either.
+        let bogus = Match {
+            start: Pos::new(5, 0),
+            end: Pos::new(5, 3),
+        };
+        let n = replace_all(&mut doc, &[bogus], "qux");
+        assert_eq!(n, 0);
+        assert_eq!(
+            doc.text(),
+            "foo",
+            "a failed delete must not still insert the replacement"
+        );
+    }
+
+    #[test]
+    fn find_all_folds_non_ascii_case_when_case_insensitive() {
+        // The vim-regex engine's own `(?i)` is Unicode-aware, unlike a
+        // hand-rolled `eq_ignore_ascii_case` scan.
+        let doc = Document::from_text("Café CAFÉ café", UndoKind::Linear);
+        assert_eq!(find_all(&doc, "café", false).len(), 3);
+        assert_eq!(find_all(&doc, "café", true).len(), 1);
+    }
+
+    #[test]
+    fn find_all_treats_a_literal_backslash_as_itself() {
+        // `\V` alone would still treat a bare `\` as an escape
+        // introducer — `literal_pattern` must escape it before handing
+        // the query to the engine.
+        let doc = Document::from_text(r"a\b c", UndoKind::Linear);
+        let matches = find_all(&doc, r"a\b", true);
+        assert_eq!(
+            matches,
+            vec![Match {
+                start: Pos::new(0, 0),
+                end: Pos::new(0, 3)
+            }]
+        );
     }
 
     #[test]
