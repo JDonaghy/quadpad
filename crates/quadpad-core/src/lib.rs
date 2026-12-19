@@ -10,7 +10,7 @@ mod layout;
 mod persistence;
 mod settings;
 
-pub use app::{QuadpadApp, TAB_BAR_ID};
+pub use app::{QuadpadApp, TAB_GROUP_ID};
 pub use encoding::{
     DecodeError, DecodedText, Encoding, LineEnding, LineEndingSummary, LineEndings, decode, encode,
 };

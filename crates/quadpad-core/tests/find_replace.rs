@@ -5,11 +5,13 @@
 //! (CLAUDE.md's testing rule). Locates things with `screen_has`, never a
 //! literal `click(x, y)`.
 
-use quadpad_core::{QuadpadApp, TAB_BAR_ID};
+use quadpad_core::{QuadpadApp, TAB_GROUP_ID};
 use quadraui::gtk::testing::GtkDriver;
+use quadraui::primitive::painted_sub_center;
+use quadraui::primitives::tab_bar::TabBarSubPart;
 use quadraui::testing::{Anchor, ConformanceDriver, DriverInput};
 use quadraui::tui::testing::TuiDriver;
-use quadraui::{AppLogic, Key, Modifiers, NamedKey, UiEvent, WidgetId};
+use quadraui::{AppLogic, Key, Modifiers, NamedKey, TabGroupSubPart, UiEvent, WidgetId};
 
 const COLS: u16 = 60;
 const ROWS: u16 = 16;
@@ -65,23 +67,35 @@ fn ctrl_enter<D: DriverInput>(d: &mut D) {
     });
 }
 
-/// Center of tab `idx` in the strip addressed by [`TAB_BAR_ID`] — every
-/// tab here is labelled `"Untitled"`, so two tabs are indistinguishable
-/// by text alone and [`ConformanceDriver::click_text`] can't target one
-/// specifically.
+/// Center of tab `idx` in pane 0's own strip — every test in this file
+/// has exactly one pane. `TabGroup` paints every pane's strip through a
+/// direct (non-widget-contract) `Primitive::paint` call on that pane's
+/// own `TabBar`, so the painted-layout record keys this by the
+/// *group's* id plus a [`TabGroupSubPart::Strip`] sub-target rather
+/// than a separate id of the strip's own — see
+/// [`quadraui::TabGroup::sub_regions`]'s doc. Needed at all because
+/// every tab here is labelled `"Untitled"`, so two tabs are
+/// indistinguishable by text alone and
+/// [`ConformanceDriver::click_text`] can't target one specifically.
 trait TabCenter {
     fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)>;
 }
 
 impl<A: AppLogic> TabCenter for TuiDriver<A> {
     fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)> {
-        self.tab_center(&WidgetId::new(TAB_BAR_ID), idx)
+        painted_sub_center(
+            &WidgetId::new(TAB_GROUP_ID),
+            TabGroupSubPart::Strip(0, TabBarSubPart::Tab(idx)).sub_target(),
+        )
     }
 }
 
 impl<A: AppLogic> TabCenter for GtkDriver<A> {
     fn nth_tab_center(&self, idx: usize) -> Option<(f32, f32)> {
-        self.tab_center(&WidgetId::new(TAB_BAR_ID), idx)
+        painted_sub_center(
+            &WidgetId::new(TAB_GROUP_ID),
+            TabGroupSubPart::Strip(0, TabBarSubPart::Tab(idx)).sub_target(),
+        )
     }
 }
 
