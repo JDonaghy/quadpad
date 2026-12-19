@@ -1,26 +1,27 @@
 //! quadpad's app skeleton: one window, a tab strip of scratchpads, VS
 //! Code keys.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use quadraui::app::{
-    Command, EditorInput, EditorWidget, Node, Run, View, column, row, status_bar, text, widget,
-};
+use quadraui::app::{EditorInput, EditorWidget};
+use quadraui::compose::TabDropInstruction;
 use quadraui::{
-    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DialogSeverity,
-    FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel,
-    FindReplaceToggle, FrameTree, Key, KeyBinding, Markdown, MessageDialogButton,
-    MessageDialogOptions, Modifiers, NamedKey, Reaction, Rect, ScreenLayout, StatusBarEvent,
-    StatusBarSegment, Surface, TabBar, TabBarEvent, TabBarGlyphs, TabItem, TextDisplayEvent,
-    UiEvent, WidgetId, Workspace,
+    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DROP_OVERLAY_ZONE_ID,
+    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, EditorHit, FR_PANEL_WIDTH,
+    FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle,
+    FrameTree, GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions,
+    Modifiers, MouseButton, NamedKey, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
+    StatusBarSegment, Surface, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout,
+    TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
+use crate::layout::{Pane, PaneId, PaneLayout};
 use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
 use crate::settings::{self, KeymapSetting, LoadOutcome, Settings};
 
@@ -38,17 +39,6 @@ const RECOVERY_NOTICE: &str = "Your tab layout couldn't be restored (the saved i
 /// next save (which overwrites the disk copy) or the next focus check
 /// that finds the file unchanged again.
 const EXTERNAL_CHANGE_WARNING: &str = "This file changed on disk since you opened it, and this tab has unsaved edits — neither has been touched. Save to overwrite the disk copy with yours.";
-
-/// Whether `event` is a tab-bar click (activate or close) that
-/// [`quadraui`]'s runtime already moved keyboard focus away from the
-/// editor for — see [`QuadpadApp::handle`].
-fn moves_focus_off_editor(event: &UiEvent) -> bool {
-    matches!(
-        event,
-        UiEvent::TabBar(id, TabBarEvent::TabActivated { .. } | TabBarEvent::TabClosed { .. })
-            if *id == WidgetId::new(TAB_BAR_ID)
-    )
-}
 
 /// Whether `a` and `b` name the same file, for deduping an open request
 /// against an already-open tab (see [`Scratchpad::tab_index_for_path`]).
@@ -68,7 +58,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// Resolves `path` against the current working directory before it is
 /// ever stored in a [`Tab`] or persisted by [`persistence::Store`] — a
 /// relative command-line argument like `notes.txt` must not survive as
-/// relative, because [`Store::save`] writes it into the index verbatim
+/// relative, because [`Store::save_with_layout`] writes it into the index verbatim
 /// and the next launch's cwd (or a restore after the index is read back)
 /// has no reason to match the one it was opened from. [`std::path::absolute`]
 /// resolves `.`/`..` lexically against the cwd without touching the
@@ -81,22 +71,52 @@ fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// Addresses the editor widget for whichever tab is active. Every tab's
-/// `EditorWidget` is built with this same id: only the active tab's is
-/// ever placed in the view tree, so there is never a collision, and
-/// reusing one id means the backend's keyboard focus (set once, in
-/// [`QuadpadApp::setup`]) survives a Ctrl+Tab/Ctrl+N tab switch untouched
-/// — the newly active tab is already the widget that id resolves to on
-/// the next frame. A tab-bar *click* is the one case this doesn't cover
-/// on its own: `TabBar::handle` moves keyboard focus to the tab strip
-/// itself, so [`QuadpadApp::handle`] hands it back to this id after
-/// every `TabActivated`/`TabClosed`.
+/// A character's class for [`Tab::word_range_at`]'s double-click word
+/// selection: a run of the same class is what a double-click on one of
+/// its characters selects — word characters, whitespace, or everything
+/// else (punctuation), the same three-way split
+/// `quadraui::app::EditorWidget`'s own (private) double-click handling
+/// uses.
+#[derive(PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Other,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else if c.is_whitespace() {
+        CharClass::Space
+    } else {
+        CharClass::Other
+    }
+}
+
+/// Prefix for a pane's own editor widget id — [`pane_editor_id`] appends
+/// the pane's own stable key, since every open pane shows its active
+/// tab's editor at once now (not just one tab, window-wide, the way a
+/// single `EditorWidget` id could be reused for before split groups
+/// existed). The backend's keyboard focus (set once, in
+/// [`QuadpadApp::setup`]) names one of these ids directly; a pane's own
+/// tab-strip click moves focus to the pane's own sub-target instead
+/// (`TabGroup::press`'s own `cx.request_focus`), so [`QuadpadApp::handle`]
+/// hands it back to that pane's editor id after every
+/// `TabActivated`/`TabClosed`.
 const EDITOR_ID: &str = "quadpad:editor";
 
-/// Addresses the tab strip shown above the editor — exported so a
-/// black-box test can locate it for `TuiDriver`/`GtkDriver`'s
+/// A pane's own editor widget id — see [`EDITOR_ID`].
+fn pane_editor_id(pane: PaneId) -> WidgetId {
+    WidgetId::new(format!("{EDITOR_ID}:{}", pane.as_u64()))
+}
+
+/// Addresses quadpad's split editor groups — exported so a black-box
+/// test can locate a pane's own tab strip
+/// (`"{TAB_GROUP_ID}:pane{k}:tabs"`, [`quadraui::TabGroup::pane_tab_bar`]'s
+/// own id scheme) for `TuiDriver`/`GtkDriver`'s
 /// `tab_center`/`tab_close_center`.
-pub const TAB_BAR_ID: &str = "quadpad:tabs";
+pub const TAB_GROUP_ID: &str = "quadpad:tabgroup";
 
 /// Addresses the status bar shown below the editor.
 const STATUS_BAR_ID: &str = "quadpad:status-bar";
@@ -104,10 +124,17 @@ const STATUS_BAR_ID: &str = "quadpad:status-bar";
 /// Addresses the Ctrl+F/Ctrl+H find/replace overlay.
 const FIND_REPLACE_ID: &str = "quadpad:find-replace";
 
-/// Addresses the Ctrl+Shift+V markdown preview pane shown beside the
-/// editor — one [`quadraui::Markdown`] widget, rebuilt every frame from
-/// the active tab's own text, so it never needs a manual refresh.
+/// Prefix for a pane's own markdown preview widget id — see
+/// [`EDITOR_ID`]'s doc for why a pane needs its own, rather than one
+/// window-wide id, now that more than one pane can be open (and showing
+/// a preview) at once. Rebuilt every frame from that pane's active tab's
+/// own text, so it never needs a manual refresh.
 const PREVIEW_ID: &str = "quadpad:preview";
+
+/// A pane's own markdown preview widget id — see [`PREVIEW_ID`].
+fn pane_preview_id(pane: PaneId) -> WidgetId {
+    WidgetId::new(format!("{PREVIEW_ID}:{}", pane.as_u64()))
+}
 
 /// Id of the Ctrl+Shift+V accelerator [`QuadpadApp::setup`] registers —
 /// see that registration's doc for why this toggle has to go through
@@ -461,6 +488,106 @@ impl Tab {
         view.set_scroll(top, left);
     }
 
+    /// `pos`, clamped to a line/column [`Self::document`] can actually
+    /// hold — [`Self::clamp_pos`] with [`Pos`] in and out, for a pane
+    /// body press's own cursor placement.
+    fn clamp_to_doc(&self, pos: Pos) -> Pos {
+        let (line, col) = self.clamp_pos((pos.line, pos.col));
+        Pos::new(line, col)
+    }
+
+    /// A left press (with no Shift) on this tab's own pane body: a
+    /// single cursor at `pos`, replacing whatever was selected —
+    /// `quadraui::app::EditorWidget`'s own `InputKind::Place` with
+    /// `extend: false`, built directly against [`Selections`]/`View`
+    /// since nothing public on `EditorWidget` constructs that input
+    /// outside its own `node`'s `quadraui::app::Node`-only wiring (see
+    /// [`QuadpadApp::handle_editor_event`]'s doc for why this crate
+    /// drives pointer input this way instead).
+    fn place_cursor(&mut self, pos: Pos) {
+        let pos = self.clamp_to_doc(pos);
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::cursor(pos));
+        }
+    }
+
+    /// A Shift-held press, or a drag, on this tab's own pane body: keeps
+    /// the current selection's anchor and moves its head to `pos` —
+    /// `InputKind::Place` with `extend: true`'s equivalent.
+    fn extend_selection_to(&mut self, pos: Pos) {
+        let pos = self.clamp_to_doc(pos);
+        let anchor = self
+            .editor
+            .selections()
+            .map(|s| s.primary().anchor)
+            .unwrap_or(pos);
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::single(Selection::new(anchor, pos)));
+        }
+    }
+
+    /// A double-click on this tab's own pane body: selects the run of
+    /// word, whitespace or punctuation characters at `pos` (see
+    /// [`char_class`]) — `InputKind::SelectWord`'s equivalent. `extend`
+    /// (Shift held) keeps the current selection's anchor and grows to
+    /// the far edge of that run instead of replacing it, matching
+    /// `EditorWidget`'s own `SelectWord` handling. Falls back to
+    /// [`Self::place_cursor`] when `pos`'s line is empty — nothing to
+    /// select a run of.
+    fn select_word_at(&mut self, pos: Pos, extend: bool) {
+        let Some((start, end)) = self.word_range_at(pos) else {
+            return self.place_cursor(pos);
+        };
+        let anchor = if extend {
+            self.editor
+                .selections()
+                .map(|s| s.primary().anchor)
+                .unwrap_or(start)
+        } else {
+            start
+        };
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_selections(Selections::single(Selection::new(anchor, end)));
+        }
+    }
+
+    /// The `[start, end)` range of same-[`char_class`] characters
+    /// around `pos` on its own line, or `None` if that line has nothing
+    /// at `pos` to run from (an empty line, or `pos` past its end).
+    fn word_range_at(&self, pos: Pos) -> Option<(Pos, Pos)> {
+        let doc = self.document()?;
+        let line = doc.line(pos.line)?;
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let col = pos.col.min(chars.len() - 1);
+        let class = char_class(chars[col]);
+        let mut start = col;
+        while start > 0 && char_class(chars[start - 1]) == class {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < chars.len() && char_class(chars[end + 1]) == class {
+            end += 1;
+        }
+        Some((Pos::new(pos.line, start), Pos::new(pos.line, end + 1)))
+    }
+
+    /// A wheel event on this tab's own pane body: scrolls `lines` (signed
+    /// — negative scrolls up), clamped to never go negative.
+    fn scroll_by(&mut self, lines: isize) {
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            let top = (view.scroll_top() as isize + lines).max(0) as usize;
+            let left = view.scroll_left();
+            view.set_scroll(top, left);
+        }
+    }
+
     /// F5's "insert date/time" (#13): inserts `text` at the cursor as
     /// one undo step (a single [`Edit::insert`] already commits as one,
     /// unlike [`find::replace_all`]'s multi-edit group), then moves the
@@ -603,37 +730,28 @@ impl Tab {
     }
 }
 
-/// One message the view's handlers report.
-enum ScratchpadMsg {
-    /// An input for the active tab's editor.
-    Editor(EditorInput),
-    /// Clicking a tab (or its own keyboard focus moving) made it active.
-    TabActivated(usize),
-    /// Clicking a tab's close button.
-    TabClosed(usize),
-    /// Ctrl+N: a new unnamed scratchpad.
-    NewTab,
-    /// Ctrl+W: close the active tab.
-    CloseActiveTab,
-    /// Ctrl+Tab / Ctrl+Shift+Tab: cycle the active tab by this many
-    /// positions, wrapping at both ends.
-    CycleTab(isize),
-    /// Clicking the status bar's line-ending segment: cycles the active
-    /// tab's ending CRLF → LF → CR → CRLF.
-    CycleLineEnding,
-    /// The markdown preview pane reported a scroll — see
-    /// [`Tab::preview_scroll`].
-    PreviewScrolled(usize),
-}
-
 /// The tab strip and editor shown in the window: one [`Tab`] per
-/// scratchpad, exactly one active, switched/closed/created with
-/// Ctrl+Tab/clicking/Ctrl+W/Ctrl+N. [`Scratchpad::close_tab`] refuses a
-/// modified tab outright — [`QuadpadApp::request_close_tab`] is what
-/// asks to save first instead, so no text is ever discarded silently.
+/// scratchpad, arranged in a [`PaneLayout`] of one or more split editor
+/// groups, switched/closed/created with Ctrl+Tab/clicking/dragging/
+/// Ctrl+W/Ctrl+N. [`Scratchpad::close_tab`] refuses a modified tab
+/// outright — [`QuadpadApp::request_close_tab`] is what asks to save
+/// first instead, so no text is ever discarded silently.
 struct Scratchpad {
+    /// Every open tab, keyed by [`Tab::id`] — not in any particular
+    /// order of its own; [`Self::layout`] is what orders and groups
+    /// them.
     tabs: Vec<Tab>,
-    active: usize,
+    /// The split pane tree: where every tab in [`Self::tabs`] sits, and
+    /// each pane's own active tab. [`crate::app`]'s rendering reads it
+    /// fresh every frame to build a [`quadraui::TabGroup`] — see
+    /// [`Self::build_tab_group`].
+    layout: PaneLayout,
+    /// Which pane holds keyboard focus — [`Self::active_tab`]/
+    /// [`Self::active_tab_mut`]'s pane, so every other method in this
+    /// crate that means "the" active tab (find/replace, save, the
+    /// status bar, …) keeps meaning exactly one tab even with several
+    /// panes open.
+    focused_pane: PaneId,
     /// The id [`Tab::new`] gives the next tab opened, scratchpad- or
     /// restore-created alike — never reused within one run, even across
     /// closes, so a stale [`persistence::Store`] write racing a close
@@ -653,9 +771,12 @@ struct Scratchpad {
 
 impl Scratchpad {
     fn new(keymap: KeymapSetting) -> Self {
+        let layout = PaneLayout::new(vec![0], 0);
+        let focused_pane = layout.panes()[0].id;
         Self {
             tabs: vec![Tab::new(0, keymap)],
-            active: 0,
+            layout,
+            focused_pane,
             next_id: 1,
             recovery_notice: None,
             keymap,
@@ -665,20 +786,39 @@ impl Scratchpad {
 
     /// Rebuilds from [`persistence::Store::load`]'s result — falls back
     /// to [`Self::new`]'s single empty tab if `loaded` found nothing to
-    /// restore (a brand new data directory).
+    /// restore (a brand new data directory). [`persistence::Loaded::layout`]
+    /// restores the split tree exactly when it names precisely the tabs
+    /// just restored — a stale or hand-edited layout naming a tab that
+    /// didn't come back (or missing one that did) falls back to one pane
+    /// holding every tab, the same shape a pre-#31 index always was,
+    /// rather than risk a [`PaneLayout`] whose tabs don't match reality.
     fn from_restored(loaded: Loaded, keymap: KeymapSetting) -> Self {
         if loaded.tabs.is_empty() {
             return Self::new(keymap);
         }
+        let active_id = loaded
+            .tabs
+            .get(loaded.active)
+            .map(|t| t.id)
+            .unwrap_or(loaded.tabs[0].id);
         let tabs: Vec<Tab> = loaded
             .tabs
             .into_iter()
             .map(|restored| Tab::from_restored(restored, keymap))
             .collect();
-        let active = loaded.active.min(tabs.len() - 1);
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        let active_index = ids.iter().position(|&id| id == active_id).unwrap_or(0);
+        let layout = loaded
+            .layout
+            .filter(|layout| layout_names_exactly(layout, &ids))
+            .unwrap_or_else(|| PaneLayout::new(ids, active_index));
+        let focused_pane = layout
+            .find_tab(active_id)
+            .unwrap_or_else(|| layout.panes()[0].id);
         Self {
             tabs,
-            active,
+            layout,
+            focused_pane,
             next_id: loaded.next_id,
             recovery_notice: loaded.index_recovered.then_some(RECOVERY_NOTICE),
             keymap,
@@ -700,10 +840,18 @@ impl Scratchpad {
     }
 
     /// A snapshot of every tab's persisted state, in tab order, for
-    /// [`persistence::Store::save`] — along with the active tab and the
-    /// next id to hand out, so a restore after this snapshot picks up
-    /// exactly where this run left off.
+    /// [`persistence::Store::save_with_layout`] — along with the active
+    /// tab's flat index and the next id to hand out, so a restore after
+    /// this snapshot picks up exactly where this run left off. The
+    /// layout itself is [`Self::layout`] — read directly by the caller,
+    /// which already holds `self`.
     fn snapshot(&self) -> (Vec<PendingTab>, usize, u64) {
+        let active_id = self.active_tab_id();
+        let active = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
         let tabs = self
             .tabs
             .iter()
@@ -718,39 +866,73 @@ impl Scratchpad {
                 modified: tab.is_modified(),
             })
             .collect();
-        (tabs, self.active, self.next_id)
+        (tabs, active, self.next_id)
+    }
+
+    fn tab_by_id(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// [`Self::focused_pane`]'s own [`Pane`], falling back to the
+    /// layout's first pane on a stale id (never actually reached in
+    /// practice — every mutation that can remove a pane also re-homes
+    /// [`Self::focused_pane`] in the same call — but a fallback is
+    /// cheaper to keep correct than an `expect` is to keep proven).
+    fn focused_pane(&self) -> &Pane {
+        self.layout
+            .pane(self.focused_pane)
+            .unwrap_or_else(|| self.layout.panes()[0])
+    }
+
+    /// The id of [`Self::focused_pane`]'s own active tab — what every
+    /// "the active tab" method in this crate (find/replace, save, the
+    /// status bar, …) means by that phrase.
+    fn active_tab_id(&self) -> u64 {
+        let pane = self.focused_pane();
+        pane.tabs[pane.active]
     }
 
     fn active_tab(&self) -> &Tab {
-        &self.tabs[self.active]
+        let id = self.active_tab_id();
+        self.tab_by_id(id)
+            .expect("every pane's tabs are ids of tabs in Self::tabs")
     }
 
     fn active_tab_mut(&mut self) -> &mut Tab {
-        &mut self.tabs[self.active]
+        let id = self.active_tab_id();
+        self.tab_by_id_mut(id)
+            .expect("every pane's tabs are ids of tabs in Self::tabs")
     }
 
-    /// Ctrl+N: opens a new unnamed scratchpad right after the active tab
-    /// and makes it active. It starts empty — Notepad never carries the
-    /// previous tab's text into a new one.
+    /// Ctrl+N: opens a new unnamed scratchpad right after the focused
+    /// pane's active tab and makes it active, in that same pane. It
+    /// starts empty — Notepad never carries the previous tab's text into
+    /// a new one.
     fn open_tab(&mut self) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.insert(self.active + 1, Tab::new(id, self.keymap));
-        self.active += 1;
+        self.tabs.push(Tab::new(id, self.keymap));
+        let pane = self.focused_pane;
+        let position = self.focused_pane().active + 1;
+        self.layout.insert_tab(pane, position, id);
     }
 
     /// Ctrl+O, once a file was actually picked and decoded: opens it in
-    /// a new tab right after the active one and makes it active — same
-    /// placement as [`Self::open_tab`], just seeded with the file's
-    /// content instead of starting empty.
+    /// a new tab right after the focused pane's active one and makes it
+    /// active — same placement as [`Self::open_tab`], just seeded with
+    /// the file's content instead of starting empty.
     fn open_file_tab(&mut self, path: PathBuf, decoded: DecodedText) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.insert(
-            self.active + 1,
-            Tab::from_opened(id, path, decoded, self.keymap),
-        );
-        self.active += 1;
+        self.tabs
+            .push(Tab::from_opened(id, path, decoded, self.keymap));
+        let pane = self.focused_pane;
+        let position = self.focused_pane().active + 1;
+        self.layout.insert_tab(pane, position, id);
     }
 
     /// `QuadpadApp::handle`'s `WindowFocused(true)` response: checks
@@ -763,96 +945,119 @@ impl Scratchpad {
         }
     }
 
-    /// Makes the tab at `index` active, if it exists.
-    fn activate(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.active = index;
-        }
+    /// Makes `tab_id` active in whichever pane it's open in, and focuses
+    /// that pane — a click on an open tab (or [`Self::open_path`]
+    /// activating one already open), as opposed to [`Self::open_tab`]/
+    /// [`Self::open_file_tab`] (a tab new to the layout). A no-op if
+    /// `tab_id` isn't open anywhere.
+    fn focus_tab(&mut self, tab_id: u64) {
+        let Some(pane) = self.layout.find_tab(tab_id) else {
+            return;
+        };
+        self.layout.activate_tab(pane, tab_id);
+        self.focused_pane = pane;
     }
 
-    /// The index of the tab backed by `path`, if one is already open —
-    /// via [`same_file`], so a relative argument and the absolute path a
+    /// The id of the tab backed by `path`, if one is already open — via
+    /// [`same_file`], so a relative argument and the absolute path a
     /// restored or previously-opened tab carries still match. Used by
     /// [`QuadpadApp::open_path`] so opening a file that's already open
     /// activates its tab instead of adding a duplicate.
-    fn tab_index_for_path(&self, path: &std::path::Path) -> Option<usize> {
+    fn tab_id_for_path(&self, path: &std::path::Path) -> Option<u64> {
         self.tabs
             .iter()
-            .position(|tab| tab.path.as_deref().is_some_and(|p| same_file(p, path)))
+            .find(|tab| tab.path.as_deref().is_some_and(|p| same_file(p, path)))
+            .map(|tab| tab.id)
     }
 
-    /// Activates the tab `delta` positions from the active one, wrapping
-    /// at both ends.
+    /// Activates the tab `delta` positions from the focused pane's
+    /// active one, wrapping at both ends of that pane's own tab list —
+    /// Ctrl+Tab/Ctrl+Shift+Tab stay within the group being edited, the
+    /// same VS Code convention `quadraui::Workspace` follows.
     fn cycle(&mut self, delta: isize) {
-        let len = self.tabs.len() as isize;
+        let pane = self.focused_pane;
+        let tabs = &self.focused_pane().tabs;
+        let len = tabs.len() as isize;
         if len == 0 {
             return;
         }
-        let next = (self.active as isize + delta).rem_euclid(len);
-        self.active = next as usize;
+        let current = self.focused_pane().active as isize;
+        let next = (current + delta).rem_euclid(len);
+        let tab_id = self.focused_pane().tabs[next as usize];
+        self.layout.activate_tab(pane, tab_id);
     }
 
-    /// Whether the tab at `index` exists and has unsaved edits —
+    /// Whether `tab_id` is open and has unsaved edits —
     /// [`QuadpadApp::request_close_tab`]'s check for whether a close
-    /// needs to ask first. `false` for an out-of-range `index`, the same
-    /// as [`Self::close_tab`]'s own bounds check, so a caller never has
-    /// to check bounds twice.
-    fn tab_is_modified(&self, index: usize) -> bool {
-        self.tabs.get(index).is_some_and(Tab::is_modified)
+    /// needs to ask first. `false` if `tab_id` isn't open at all, the
+    /// same as [`Self::close_tab`]'s own check, so a caller never has to
+    /// check twice.
+    fn tab_is_modified(&self, tab_id: u64) -> bool {
+        self.tab_by_id(tab_id).is_some_and(Tab::is_modified)
     }
 
-    /// Closes the tab at `index`, unless it is the last remaining tab or
+    /// Closes `tab_id`, unless it is the layout's last remaining tab or
     /// its buffer has unsaved edits — refusing a modified close is what
     /// sends a click or Ctrl+W through
     /// [`QuadpadApp::request_close_tab`]'s save prompt instead, rather
     /// than discarding text silently. Returns whether the tab closed.
     ///
-    /// Closing the active tab activates whichever tab slid into its
-    /// index (its right-hand neighbour, or — when it was last — the new
-    /// last tab, its left-hand neighbour), the same close-neighbour rule
-    /// `quadraui::Workspace` documents.
-    fn close_tab(&mut self, index: usize) -> bool {
-        self.close_tab_inner(index, false)
+    /// Closing the last tab of a pane removes the pane (see
+    /// [`PaneLayout::close_tab`]'s own doc); closing the layout's only
+    /// remaining tab anywhere is refused here rather than left to that —
+    /// a `false` return routes it through the same "nothing to close"
+    /// path [`Self::close_tab_inner`]'s `force` case replaces in place
+    /// instead.
+    fn close_tab(&mut self, tab_id: u64) -> bool {
+        self.close_tab_inner(tab_id, false)
     }
 
     /// [`Self::close_tab`], but closes a modified tab too — for after
     /// [`QuadpadApp::request_close_tab`]'s save prompt has already
     /// resolved (Don't Save discards the edit outright; Save calls this
     /// only once the write itself succeeded). Unlike [`Self::close_tab`],
-    /// this never refuses the last remaining tab: closing it would leave
-    /// zero tabs open, so it is replaced in place with a fresh, empty
-    /// Untitled tab instead, which still discards the old text (and, on
-    /// `Save`, leaves the just-written file's tab gone too) without ever
-    /// going tabless.
-    fn force_close_tab(&mut self, index: usize) -> bool {
-        self.close_tab_inner(index, true)
+    /// this never refuses the layout's last remaining tab: closing it
+    /// would leave zero tabs open, so it is replaced in place with a
+    /// fresh, empty Untitled tab instead, which still discards the old
+    /// text (and, on `Save`, leaves the just-written file's tab gone
+    /// too) without ever going tabless.
+    fn force_close_tab(&mut self, tab_id: u64) -> bool {
+        self.close_tab_inner(tab_id, true)
     }
 
     /// [`Self::close_tab`]/[`Self::force_close_tab`]'s shared body —
     /// `force` skips the modified check the plain, prompt-free close
-    /// still enforces, and also lets the last remaining tab be replaced
-    /// by a fresh one in place rather than refused outright.
-    fn close_tab_inner(&mut self, index: usize, force: bool) -> bool {
-        if index >= self.tabs.len() {
+    /// still enforces, and also lets the layout's last remaining tab be
+    /// replaced by a fresh one in place rather than refused outright.
+    fn close_tab_inner(&mut self, tab_id: u64, force: bool) -> bool {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return false;
-        }
-        if self.tabs.len() <= 1 {
+        };
+        let last_tab_anywhere = self.tabs.len() <= 1;
+        if last_tab_anywhere {
             if !force {
                 return false;
             }
             let id = self.next_id;
             self.next_id += 1;
-            self.tabs[index] = Tab::new(id, self.keymap);
+            // Exactly one tab means exactly one pane too — splitting
+            // requires at least two tabs to split a pane's own tabs
+            // across (see `PaneLayout::split_pane`'s doc).
+            let pane = self.layout.panes()[0].id;
+            self.tabs.push(Tab::new(id, self.keymap));
+            self.layout.insert_tab(pane, 0, id);
+            self.layout.close_tab(tab_id);
+            self.tabs.retain(|t| t.id != tab_id);
+            self.focused_pane = pane;
             return true;
         }
-        if !force && self.tabs[index].is_modified() {
+        if !force && tab.is_modified() {
             return false;
         }
-        self.tabs.remove(index);
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if self.active > index {
-            self.active -= 1;
+        self.layout.close_tab(tab_id);
+        self.tabs.retain(|t| t.id != tab_id);
+        if self.layout.pane(self.focused_pane).is_none() {
+            self.focused_pane = self.layout.panes()[0].id;
         }
         true
     }
@@ -867,70 +1072,48 @@ impl Scratchpad {
         }
     }
 
-    /// The tab strip shown above the editor: one [`TabItem`] per open
-    /// tab, the active one flagged and the modified marker set from
-    /// [`Tab::is_modified`].
-    fn tab_bar_node(&self) -> Node<ScratchpadMsg> {
-        let bar = TabBar {
-            id: WidgetId::new(TAB_BAR_ID),
-            tabs: self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(i, tab)| TabItem {
-                    label: tab.display_name(),
-                    is_active: i == self.active,
-                    is_dirty: tab.is_modified(),
-                    is_preview: false,
-                    is_closable: true,
-                })
-                .collect(),
-            // The default dirty/close glyphs are Nerd Font codicon
-            // codepoints on every pixel backend (TUI alone already
-            // falls back to plain `●`/`×`) — overridden here so the
-            // modified marker and close button read the same way with
-            // no font requirement, on any backend.
-            glyphs: TabBarGlyphs::new()
-                .with_dirty_glyph("●")
-                .with_close_glyph("×"),
-            ..Default::default()
-        };
-        widget(bar)
-            .on(|id, event| match event {
-                UiEvent::TabBar(bar_id, TabBarEvent::TabActivated { index }) if *bar_id == id => {
-                    Some(ScratchpadMsg::TabActivated(*index))
-                }
-                UiEvent::TabBar(bar_id, TabBarEvent::TabClosed { index }) if *bar_id == id => {
-                    Some(ScratchpadMsg::TabClosed(*index))
-                }
-                UiEvent::KeyPressed { key, modifiers, .. } => {
-                    Self::global_shortcut(key, *modifiers)
-                }
-                _ => None,
+    /// Builds a fresh [`TabGroup`] from [`Self::layout`]/[`Self::tabs`]
+    /// — the single source of truth both stay, rather than kept as a
+    /// `TabGroup`'s own state across frames. A tab shows a leading `●`
+    /// baked into its own label when [`Tab::is_modified`], since
+    /// [`TabGroupTab`] carries no separate dirty flag of its own.
+    fn build_tab_group(&self) -> TabGroup {
+        let panes = self.layout.panes();
+        let ids: Vec<PaneId> = panes.iter().map(|p| p.id).collect();
+        let group_panes = panes
+            .iter()
+            .map(|pane| {
+                let tabs = pane
+                    .tabs
+                    .iter()
+                    .map(|&tid| {
+                        let tab = self
+                            .tab_by_id(tid)
+                            .expect("every pane's tabs are ids of tabs in Self::tabs");
+                        let label = if tab.is_modified() {
+                            format!("● {}", tab.display_name())
+                        } else {
+                            tab.display_name()
+                        };
+                        TabGroupTab::new(tid.to_string(), label)
+                    })
+                    .collect();
+                let active_id = pane.tabs[pane.active];
+                TabGroupPane::new(
+                    format!("pane:{}", pane.id.as_u64()),
+                    tabs,
+                    active_id.to_string(),
+                )
             })
-            .content()
-    }
-
-    /// Ctrl+N, Ctrl+W and Ctrl+Tab/Ctrl+Shift+Tab, matched here — on the
-    /// tab strip's own leaf, which [`Scratchpad::view`] places ahead of
-    /// the editor's in [`Run::handle`]'s sibling-leaf scan — because a
-    /// focused [`EditorWidget::node`] claims every `KeyPressed` event
-    /// outright, so a handler placed after it in that scan never sees
-    /// these at all. It also fires while the tab bar itself is focused,
-    /// which is a plus, not just a workaround for the scan order.
-    fn global_shortcut(key: &Key, modifiers: Modifiers) -> Option<ScratchpadMsg> {
-        if let Some(delta) = Workspace::cycle_delta(key, modifiers) {
-            return Some(ScratchpadMsg::CycleTab(delta));
-        }
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        if !ctrl {
-            return None;
-        }
-        match key {
-            Key::Char(c) if c.eq_ignore_ascii_case(&'n') => Some(ScratchpadMsg::NewTab),
-            Key::Char(c) if c.eq_ignore_ascii_case(&'w') => Some(ScratchpadMsg::CloseActiveTab),
-            _ => None,
-        }
+            .collect();
+        let group_layout = to_group_layout(&self.layout.shape(), &ids);
+        TabGroup::from_layout(
+            WidgetId::new(TAB_GROUP_ID),
+            group_panes,
+            group_layout,
+            quadraui::SplitDirection::Horizontal,
+        )
+        .expect("PaneLayout::shape names every pane exactly once, by construction")
     }
 
     /// Ctrl+Shift+V (#16): flips the active tab's own preview pane open
@@ -945,21 +1128,14 @@ impl Scratchpad {
     /// rendering the active tab's own current text through
     /// `quadraui::compose::markdown::render_markdown_to_styled` — rebuilt
     /// from [`Self::view`] every frame, so typing in the editor updates
-    /// it with no refresh step of its own.
-    fn preview_node(&self) -> Node<ScratchpadMsg> {
-        let tab = self.active_tab();
-        let mut preview = Markdown::new(WidgetId::new(PREVIEW_ID), tab.editor.text());
+    /// it with no refresh step of its own. `pane`'s own id is baked into
+    /// the returned widget's id (see [`pane_preview_id`]) so two panes
+    /// that both have their active tab's preview open paint and route as
+    /// two distinct widgets rather than colliding on [`PREVIEW_ID`].
+    fn preview_descriptor(&self, pane: PaneId, tab: &Tab) -> Markdown {
+        let mut preview = Markdown::new(pane_preview_id(pane), tab.editor.text());
         preview.scroll_offset = tab.preview_scroll;
-        widget(preview)
-            .on(|id, event| match event {
-                UiEvent::TextDisplay(widget_id, TextDisplayEvent::Scrolled { new_offset })
-                    if *widget_id == id =>
-                {
-                    Some(ScratchpadMsg::PreviewScrolled(*new_offset))
-                }
-                _ => None,
-            })
-            .content()
+        preview
     }
 
     /// The status bar shown below the editor: on the left the active
@@ -977,7 +1153,7 @@ impl Scratchpad {
     /// for `EditorWidget::prompt_kind`/`prompt_input`, since the prompt
     /// and the cursor position are never both relevant at once (the
     /// prompt hasn't moved the cursor yet).
-    fn status_bar_node(&self) -> Node<ScratchpadMsg> {
+    fn status_bar_descriptor(&self) -> quadraui::StatusBar {
         let tab = self.active_tab();
         let segment = |text: String, action_id: Option<WidgetId>| StatusBarSegment {
             text,
@@ -1013,83 +1189,85 @@ impl Scratchpad {
                 segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
             ]
         };
-        status_bar(left, right)
-            .id(STATUS_BAR_ID)
-            .on(|id, event| match event {
-                UiEvent::StatusBar(bar_id, StatusBarEvent::SegmentClicked { id: seg_id })
-                    if *bar_id == id && *seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) =>
-                {
-                    Some(ScratchpadMsg::CycleLineEnding)
-                }
-                _ => None,
-            })
-            .content()
+        quadraui::StatusBar {
+            id: WidgetId::new(STATUS_BAR_ID),
+            left_segments: left,
+            right_segments: right,
+        }
     }
 }
 
-impl View for Scratchpad {
-    type Msg = ScratchpadMsg;
-
-    fn view(&self) -> Node<Self::Msg> {
-        let mut rows = Vec::with_capacity(6);
-        if let Some(notice) = self.recovery_notice {
-            rows.push(text(notice));
+/// `shape`'s tree with every [`PaneId`] leaf replaced by its index in
+/// `ids` — [`Scratchpad::build_tab_group`]'s own translation from
+/// [`PaneLayout::shape`] to the [`GroupLayout`] `TabGroup::from_layout`
+/// takes, and [`crate::layout::SplitDirection`] to
+/// [`quadraui::SplitDirection`].
+fn to_group_layout(shape: &crate::layout::LayoutShape, ids: &[PaneId]) -> GroupLayout {
+    match shape {
+        crate::layout::LayoutShape::Leaf(id) => {
+            let idx = ids
+                .iter()
+                .position(|x| x == id)
+                .expect("shape and Self::panes walk the same tree in the same pre-order");
+            GroupLayout::Leaf(idx)
         }
-        if let Some(notice) = &self.settings_notice {
-            rows.push(text(notice.clone()));
-        }
-        if self.active_tab().conflict {
-            rows.push(text(EXTERNAL_CHANGE_WARNING));
-        }
-        rows.push(self.tab_bar_node());
-        let editor = self.active_tab().editor.node(ScratchpadMsg::Editor);
-        if self.active_tab().preview_visible {
-            rows.push(row([editor, self.preview_node()]));
-        } else {
-            rows.push(editor);
-        }
-        rows.push(self.status_bar_node());
-        column(rows)
+        crate::layout::LayoutShape::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => GroupLayout::Split {
+            direction: to_quadraui_direction(*direction),
+            ratio: *ratio,
+            first: Box::new(to_group_layout(first, ids)),
+            second: Box::new(to_group_layout(second, ids)),
+        },
     }
+}
 
-    fn update(&mut self, msg: Self::Msg) -> Command {
-        match msg {
-            ScratchpadMsg::Editor(input) => {
-                let tab = self.active_tab_mut();
-                tab.editor.update(input);
-                tab.resync_line_endings();
-            }
-            ScratchpadMsg::TabActivated(index) => self.activate(index),
-            ScratchpadMsg::TabClosed(index) => {
-                self.close_tab(index);
-            }
-            ScratchpadMsg::NewTab => self.open_tab(),
-            ScratchpadMsg::CloseActiveTab => {
-                self.close_tab(self.active);
-            }
-            ScratchpadMsg::CycleTab(delta) => self.cycle(delta),
-            ScratchpadMsg::PreviewScrolled(offset) => {
-                self.active_tab_mut().preview_scroll = offset;
-            }
-            ScratchpadMsg::CycleLineEnding => {
-                let tab = self.active_tab_mut();
-                let next = tab.line_endings.default_ending().next();
-                tab.line_endings.convert_to(next);
-            }
-        }
-        Command::None
+fn to_quadraui_direction(direction: crate::layout::SplitDirection) -> quadraui::SplitDirection {
+    match direction {
+        crate::layout::SplitDirection::Horizontal => quadraui::SplitDirection::Horizontal,
+        crate::layout::SplitDirection::Vertical => quadraui::SplitDirection::Vertical,
     }
+}
+
+fn from_quadraui_direction(direction: quadraui::SplitDirection) -> crate::layout::SplitDirection {
+    match direction {
+        quadraui::SplitDirection::Horizontal => crate::layout::SplitDirection::Horizontal,
+        quadraui::SplitDirection::Vertical => crate::layout::SplitDirection::Vertical,
+    }
+}
+
+/// Whether `layout`'s panes hold exactly the tab ids in `ids` — each
+/// once, no more, no fewer — [`Scratchpad::from_restored`]'s guard
+/// against trusting a [`PaneLayout`] that doesn't match the tabs that
+/// actually came back (a hand-edited index, or one a future format
+/// change pruned tabs out from under).
+fn layout_names_exactly(layout: &PaneLayout, ids: &[u64]) -> bool {
+    let mut named: Vec<u64> = layout
+        .panes()
+        .iter()
+        .flat_map(|pane| pane.tabs.iter().copied())
+        .collect();
+    named.sort_unstable();
+    let mut want = ids.to_vec();
+    want.sort_unstable();
+    named == want
 }
 
 /// Ctrl+F/Ctrl+H's find/replace overlay and its live search results.
 ///
-/// Lives on [`QuadpadApp`] rather than inside [`Scratchpad`]'s own
-/// [`View`] tree: [`FindReplacePanel`] is a floating primitive —
+/// Lives on [`QuadpadApp`] rather than inside a declarative `View`
+/// tree: [`FindReplacePanel`] is a floating primitive —
 /// `quadraui`'s own `find_replace` example composites it directly over a
-/// plain [`AppLogic`] host's `ScreenLayout`/`FrameTree`, not through the
-/// declarative `column`/`widget` tree every leaf in [`Scratchpad::view`]
-/// uses — so [`QuadpadApp::render`]/[`QuadpadApp::frame_tree`] composite
-/// it the same way, on top of whatever [`Run::render`] already painted.
+/// plain [`AppLogic`] host's `ScreenLayout`/`FrameTree` — and
+/// [`QuadpadApp::render`]/[`QuadpadApp::frame_tree`] composite the whole
+/// tab/editor area (not just this overlay) the same way now, for the
+/// same reason: quadraui's `TabGroup` paints its own dividers and strips
+/// but leaves each pane's body to the host, at a rect only known once
+/// `TabGroup`'s own layout runs, which a declarative `column`/`widget`
+/// tree has no way to place a leaf at.
 struct FindState {
     panel: FindReplacePanel,
     /// Whether the overlay is shown. A hidden panel paints and routes
@@ -1167,17 +1345,61 @@ enum SaveChoice {
     Cancel,
 }
 
-/// `quadpad-core`'s `quadraui::AppLogic`: one window, one tab strip.
+/// One pane of [`QuadpadApp::render`]'s last `TabGroup` paint, cached
+/// for [`QuadpadApp::frame_tree`] (no [`Backend`] of its own) and
+/// [`QuadpadApp::handle`] (translating a drop's pane index back to a
+/// [`PaneId`]) to read back rather than re-laying `TabGroup` out.
+#[derive(Clone)]
+struct CachedPane {
+    id: PaneId,
+    /// The rect [`Scratchpad::active_tab`]'s own editor (or, when that
+    /// tab's preview is open, the left half of it) was painted into.
+    editor_bounds: Rect,
+    /// The right half of the pane's body, while that pane's active
+    /// tab's preview is open.
+    preview_bounds: Option<Rect>,
+}
+
+/// [`QuadpadApp::render`]'s last `TabGroup`/pane-body paint, in pane
+/// order — empty until the first [`QuadpadApp::render`] call, the same
+/// "relies on a render having happened" caveat [`QuadpadApp::find_rect`]
+/// already carries.
+#[derive(Clone, Default)]
+struct PaneFrame {
+    /// The rect `TabGroup` itself was painted into.
+    group_rect: Rect,
+    /// The rect the status bar was painted into.
+    status_rect: Rect,
+    panes: Vec<CachedPane>,
+}
+
+impl PaneFrame {
+    fn pane(&self, id: PaneId) -> Option<&CachedPane> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+}
+
+/// `quadpad-core`'s `quadraui::AppLogic`: one window, split editor
+/// groups.
 ///
-/// Wraps [`Run`] (the adapter that turns any [`View`] into an
-/// [`AppLogic`]) instead of handing `Run::new(Scratchpad::new())`
-/// straight to a runner, so [`AppLogic::setup`] can give the active
-/// editor keyboard focus before the first frame paints. `View` itself has
-/// no setup hook, and without this a brand new window would need a click
-/// or a Tab press before the editor took a single key — unlike Notepad,
-/// which is ready to type into as soon as it opens.
+/// Drives [`Scratchpad`] directly — a plain state struct with no `View`
+/// of its own — rather than through `quadraui::app::Run`: that
+/// declarative `column`/`widget` tree has no way to place a leaf at a
+/// rect only known once a compose widget's own layout runs, which is
+/// exactly [`TabGroup`]'s pane bodies (see [`FindState`]'s doc, which
+/// already composited the find/replace overlay the same way for the
+/// same reason, before split groups existed). [`Self::render`] paints
+/// `TabGroup` and every pane's own body by hand, [`Self::frame_tree`]
+/// registers the same widgets at the same rects for routing — cached in
+/// [`Self::pane_frame`], since `frame_tree` has no [`Backend`] of its
+/// own to lay `TabGroup` out again — and [`Self::handle`] applies the
+/// `TabGroup`/`Editor` intents that routing reports back onto
+/// [`Scratchpad::layout`]/[`Scratchpad::tabs`], [`Self::setup`] gives
+/// the active editor keyboard focus before the first frame paints
+/// (there is no setup hook `Run`'s own `View` + `AppLogic::setup` combo
+/// relied on, now that nothing here implements `View` at all).
 pub struct QuadpadApp {
-    run: Run<Scratchpad>,
+    run: Scratchpad,
     /// `None` for [`Self::new`] — no persistence at all, which is also
     /// what keeps every pre-existing black-box test free of filesystem
     /// side effects, since they all build a `QuadpadApp` this way.
@@ -1189,13 +1411,18 @@ pub struct QuadpadApp {
     /// Ctrl+F/Ctrl+H's own overlay and search state.
     find: FindState,
     /// The box [`Self::render`] last painted the find/replace overlay
-    /// in — [`Self::frame_tree`] reads it back since, unlike
-    /// [`Run::frame_tree`], it has no backend to recompute the overlay's
-    /// anchored rect from scratch. Between opening the overlay and its
-    /// first paint this still holds the previous (or default) rect, so
-    /// hit-testing the overlay relies on a render having happened since
-    /// it opened, which every runner does before delivering more input.
+    /// in — [`Self::frame_tree`] reads it back since it has no backend
+    /// of its own to recompute the overlay's anchored rect from
+    /// scratch. Between opening the overlay and its first paint this
+    /// still holds the previous (or default) rect, so hit-testing the
+    /// overlay relies on a render having happened since it opened,
+    /// which every runner does before delivering more input.
     find_rect: Cell<Rect>,
+    /// What [`Self::render`] last painted the `TabGroup`/pane bodies
+    /// into — [`Self::frame_tree`] reads this back for the same reason
+    /// [`Self::find_rect`] exists: no backend of its own to lay
+    /// `TabGroup` out again. See [`PaneFrame`]'s own doc.
+    pane_frame: RefCell<PaneFrame>,
     /// Files a command-line launch asked opened, not yet processed —
     /// set by [`Self::with_cli_args`], drained by [`Self::setup`] once a
     /// [`Backend`] exists to show an open-failure dialog through. Empty
@@ -1229,11 +1456,12 @@ impl QuadpadApp {
     pub fn new() -> Self {
         let settings = Settings::default();
         Self {
-            run: Run::new(Scratchpad::new(settings.keymap)),
+            run: Scratchpad::new(settings.keymap),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
+            pane_frame: RefCell::new(PaneFrame::default()),
             cli_open: Vec::new(),
             zoom_steps: 0,
             settings,
@@ -1278,11 +1506,12 @@ impl QuadpadApp {
         let mut scratchpad = Scratchpad::from_restored(store.load(), settings.keymap);
         scratchpad.settings_notice = notice;
         Self {
-            run: Run::new(scratchpad),
+            run: scratchpad,
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
             find_rect: Cell::new(Rect::default()),
+            pane_frame: RefCell::new(PaneFrame::default()),
             cli_open: Vec::new(),
             zoom_steps: 0,
             settings,
@@ -1343,18 +1572,20 @@ impl QuadpadApp {
     fn flush(&mut self) {
         let Some(store) = &self.store else { return };
         let (tabs, active, next_id) = self.run.snapshot();
-        store.save(&tabs, active, next_id);
+        store.save_with_layout(&tabs, active, next_id, Some(&self.run.layout));
         self.debounce.clear();
     }
 
-    /// The active editor's own placed rect, for anchoring the find/
-    /// replace overlay at its top-right corner — `()` is `Run`'s own
-    /// `AreaId`, cheap to rebuild from [`AppLogic::frame_tree`] the same
-    /// way [`Run::render`] already does for painting.
+    /// The focused pane's own editor rect, for anchoring the find/
+    /// replace overlay at its top-right corner — [`Self::pane_frame`]'s
+    /// cache of [`Self::render`]'s last paint, the only place that rect
+    /// is known (no backend of its own here to lay `TabGroup` out
+    /// again).
     fn find_group_bounds(&self) -> Rect {
-        AppLogic::frame_tree(&self.run, ())
-            .find(&WidgetId::new(EDITOR_ID))
-            .map(|node| node.rect)
+        self.pane_frame
+            .borrow()
+            .pane(self.run.focused_pane)
+            .map(|p| p.editor_bounds)
             .unwrap_or_default()
     }
 
@@ -1549,7 +1780,7 @@ impl QuadpadApp {
             FindReplaceEvent::ReplaceAll => self.replace_all(),
             FindReplaceEvent::Close => {
                 self.find.visible = false;
-                backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
             }
             FindReplaceEvent::FieldEdited { .. } | FindReplaceEvent::Toggled { .. } => {}
         }
@@ -1629,9 +1860,42 @@ impl QuadpadApp {
         }
         match key {
             Key::Char(c)
-                if c.eq_ignore_ascii_case(&'w') && self.run.tab_is_modified(self.run.active) =>
+                if c.eq_ignore_ascii_case(&'w')
+                    && self.run.tab_is_modified(self.run.active_tab_id()) =>
             {
-                Some(self.request_close_tab(self.run.active, backend))
+                Some(self.request_close_tab(self.run.active_tab_id(), backend))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ctrl+N (a new unnamed scratchpad), an unmodified Ctrl+W (closes
+    /// outright — a modified one is [`Self::close_shortcut`]'s prompt,
+    /// intercepted ahead of this) and Ctrl+Tab/Ctrl+Shift+Tab (cycle the
+    /// focused pane's active tab). `None` for every other key, matching
+    /// [`Self::close_shortcut`]/[`Self::file_shortcut`]'s own shape —
+    /// these three used to be [`Scratchpad`]'s own tab-strip `Node`
+    /// handler, back when a `quadraui::app::View` tree routed them; with
+    /// nothing left implementing `View`, [`Self::handle`] matches them
+    /// directly instead, in the same position in its own shortcut chain
+    /// that handler held.
+    fn tab_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
+        if let Some(delta) = quadraui::Workspace::cycle_delta(key, modifiers) {
+            self.run.cycle(delta);
+            return Some(Reaction::Redraw);
+        }
+        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
+        if !ctrl {
+            return None;
+        }
+        match key {
+            Key::Char(c) if c.eq_ignore_ascii_case(&'n') => {
+                self.run.open_tab();
+                Some(Reaction::Redraw)
+            }
+            Key::Char(c) if c.eq_ignore_ascii_case(&'w') => {
+                self.run.close_tab(self.run.active_tab_id());
+                Some(Reaction::Redraw)
             }
             _ => None,
         }
@@ -1753,8 +2017,8 @@ impl QuadpadApp {
     /// is never the one that ends up stored on the resulting [`Tab`].
     fn open_path(&mut self, path: PathBuf, backend: &mut dyn Backend) {
         let path = absolute_path(path);
-        if let Some(index) = self.run.tab_index_for_path(&path) {
-            self.run.activate(index);
+        if let Some(tab_id) = self.run.tab_id_for_path(&path) {
+            self.run.focus_tab(tab_id);
             return;
         }
         let bytes = match persistence::read_file(&path) {
@@ -1887,16 +2151,16 @@ impl QuadpadApp {
         }
     }
 
-    /// Ctrl+W (via [`Self::close_shortcut`]) or a tab-bar close click
-    /// (via [`Self::handle`]'s own `TabBarEvent::TabClosed` interception)
-    /// on the tab at `index`: both callers only reach this once
+    /// Ctrl+W (via [`Self::close_shortcut`]) or a tab-strip close click
+    /// (via [`Self::handle`]'s own `TabGroupEvent::TabClosed`
+    /// interception) on `tab_id`: both callers only reach this once
     /// [`Scratchpad::tab_is_modified`] is already true, but it is
     /// checked again here too, so closing a tab that turns out to be
     /// clean (or already gone) just closes it outright with no prompt.
     ///
-    /// Activates `index` before prompting, so the prompt's `tab_name`
-    /// and — on `Save` — [`Self::save_active`]'s own target are both
-    /// this tab, not whatever was active before the close was requested.
+    /// Focuses `tab_id` before prompting, so the prompt's `tab_name` and
+    /// — on `Save` — [`Self::save_active`]'s own target are both this
+    /// tab, not whatever was active before the close was requested.
     /// `Cancel` restores whichever tab was active beforehand (so clicking
     /// × on an inactive modified tab and cancelling doesn't leave that
     /// tab active) and otherwise leaves everything exactly as it was;
@@ -1910,28 +2174,266 @@ impl QuadpadApp {
     /// cancelled Save As (an unnamed scratchpad with nowhere else to go)
     /// leaves the tab open rather than discarding it on a save that
     /// never happened.
-    fn request_close_tab(&mut self, index: usize, backend: &mut dyn Backend) -> Reaction {
-        if !self.run.tab_is_modified(index) {
-            self.run.close_tab(index);
+    fn request_close_tab(&mut self, tab_id: u64, backend: &mut dyn Backend) -> Reaction {
+        if !self.run.tab_is_modified(tab_id) {
+            self.run.close_tab(tab_id);
             return Reaction::Redraw;
         }
-        let previously_active = self.run.active;
-        self.run.activate(index);
+        let previously_active = self.run.active_tab_id();
+        self.run.focus_tab(tab_id);
         let tab_name = self.run.active_tab().display_name();
         match self.confirm_close(backend, &tab_name) {
             SaveChoice::Cancel => {
-                self.run.activate(previously_active);
+                self.run.focus_tab(previously_active);
             }
             SaveChoice::DontSave => {
-                self.run.force_close_tab(index);
+                self.run.force_close_tab(tab_id);
             }
             SaveChoice::Save => {
                 if self.save_active(backend) {
-                    self.run.force_close_tab(index);
+                    self.run.force_close_tab(tab_id);
                 }
             }
         }
         Reaction::Redraw
+    }
+
+    /// The id [`Scratchpad::layout`] gave pane `pane_idx` as of the last
+    /// `TabGroup` this app built — the same pre-order
+    /// [`PaneLayout::panes`] walks, which is the index a `TabGroup`
+    /// intent names it by. `None` once the index is stale (the layout
+    /// reshaped between that build and this event, which a drop that
+    /// already applied once can't actually do to itself again, but the
+    /// lookup stays a plain `Option` rather than an `expect` because
+    /// nothing upstream promises it never happens).
+    fn pane_id_at(&self, pane_idx: usize) -> Option<PaneId> {
+        self.run.layout.panes().get(pane_idx).map(|p| p.id)
+    }
+
+    /// The pane whose own editor widget id (see [`pane_editor_id`]) is
+    /// `id`, if any.
+    fn pane_for_editor_id(&self, id: WidgetId) -> Option<PaneId> {
+        self.run
+            .layout
+            .panes()
+            .iter()
+            .map(|p| p.id)
+            .find(|&pane| pane_editor_id(pane) == id)
+    }
+
+    /// The pane whose own markdown preview widget id (see
+    /// [`pane_preview_id`]) is `id`, if any.
+    fn pane_for_preview_id(&self, id: WidgetId) -> Option<PaneId> {
+        self.run
+            .layout
+            .panes()
+            .iter()
+            .map(|p| p.id)
+            .find(|&pane| pane_preview_id(pane) == id)
+    }
+
+    /// Applies one `TabGroup` intent — [`UiEvent::TabGroup`] routed
+    /// through the generic engine's dispatch into `TabGroup`'s own
+    /// `Interactive::handle` — onto [`Scratchpad::layout`]/
+    /// [`Scratchpad::tabs`], which stay the single source of truth the
+    /// `TabGroup` this app paints is rebuilt from every frame (see
+    /// [`Scratchpad::build_tab_group`]).
+    fn handle_tab_group_event(
+        &mut self,
+        intent: TabGroupEvent,
+        backend: &mut dyn Backend,
+    ) -> Reaction {
+        match intent {
+            TabGroupEvent::TabActivated { pane_idx, tab_id } => {
+                let (Some(pane), Ok(tab_id)) = (self.pane_id_at(pane_idx), tab_id.parse::<u64>())
+                else {
+                    return Reaction::Continue;
+                };
+                self.run.layout.activate_tab(pane, tab_id);
+                self.run.focused_pane = pane;
+                backend.set_focus(Some(pane_editor_id(pane)));
+                Reaction::Redraw
+            }
+            TabGroupEvent::TabClosed { tab_id, .. } => {
+                let Ok(tab_id) = tab_id.parse::<u64>() else {
+                    return Reaction::Continue;
+                };
+                // A click on a *modified* tab's close button needs the
+                // same save prompt Ctrl+W gets from
+                // `Self::close_shortcut`. A clean tab (or one that turns
+                // out not to exist) just closes outright.
+                let reaction = if self.run.tab_is_modified(tab_id) {
+                    self.request_close_tab(tab_id, backend)
+                } else {
+                    self.run.close_tab(tab_id);
+                    Reaction::Redraw
+                };
+                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+                reaction
+            }
+            TabGroupEvent::DividerResized { divider_idx, ratio } => {
+                self.run.layout.set_divider_ratio(divider_idx, ratio);
+                Reaction::Redraw
+            }
+            TabGroupEvent::PaneFocused { pane_idx } => {
+                let Some(pane) = self.pane_id_at(pane_idx) else {
+                    return Reaction::Continue;
+                };
+                self.run.focused_pane = pane;
+                backend.set_focus(Some(pane_editor_id(pane)));
+                Reaction::Redraw
+            }
+            TabGroupEvent::TabDropped {
+                tab_id,
+                instruction,
+            } => {
+                self.apply_tab_drop(&tab_id, instruction);
+                backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
+                Reaction::Redraw
+            }
+            // `NewTabRequested`/the applied-drop events: `TabGroup`
+            // only ever reports these from `TabGroup::apply`, which
+            // this app never calls — it applies drops itself, onto
+            // `PaneLayout`, through the `TabDropped` arm above.
+            _ => Reaction::Continue,
+        }
+    }
+
+    /// Translates a dragged tab's drop — [`TabDropInstruction`], the
+    /// instruction `TabGroup` itself resolved from where the pointer
+    /// was released — into the matching [`PaneLayout`] mutation: the
+    /// same translation [`quadraui::TabGroup::apply`] does onto its own
+    /// internal pane list, done here onto [`Scratchpad::layout`]
+    /// instead, which is what this app actually persists and rebuilds
+    /// `TabGroup` from.
+    fn apply_tab_drop(&mut self, tab_id: &str, instruction: TabDropInstruction) {
+        let Ok(tab_id) = tab_id.parse::<u64>() else {
+            return;
+        };
+        match instruction {
+            TabDropInstruction::NoOp => {}
+            TabDropInstruction::Reorder {
+                pane_idx, to_idx, ..
+            } => {
+                if let Some(pane) = self.pane_id_at(pane_idx) {
+                    self.run.layout.move_tab(tab_id, pane, to_idx);
+                }
+            }
+            TabDropInstruction::MoveToPane {
+                to_pane_idx,
+                insert_idx,
+                ..
+            } => {
+                if let Some(pane) = self.pane_id_at(to_pane_idx) {
+                    self.run.layout.move_tab(tab_id, pane, insert_idx);
+                    self.run.focused_pane = pane;
+                }
+            }
+            TabDropInstruction::SplitToNewPane {
+                target_pane_idx,
+                edge,
+                split_direction,
+                ..
+            } => {
+                if let Some(target) = self.pane_id_at(target_pane_idx) {
+                    let new_first = matches!(edge, DropEdge::Left | DropEdge::Top);
+                    let direction = from_quadraui_direction(split_direction);
+                    if let Some(new_pane) = self
+                        .run
+                        .layout
+                        .split_tab_into(target, tab_id, direction, new_first)
+                    {
+                        self.run.focused_pane = new_pane;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One `UiEvent::Editor`/`UiEvent::TextDisplay` reported by a pane's
+    /// own editor or markdown preview body — a press/drag places or
+    /// extends a selection, a double-click selects the word under it, a
+    /// wheel scrolls, and any of them also focuses that pane, the same
+    /// way a tab-strip click does.
+    fn handle_editor_event(
+        &mut self,
+        id: WidgetId,
+        event: EditorEvent,
+        backend: &mut dyn Backend,
+    ) -> Reaction {
+        let Some(pane) = self.pane_for_editor_id(id) else {
+            return Reaction::Continue;
+        };
+        self.run.focused_pane = pane;
+        backend.set_focus(Some(id));
+        let tab = self.run.active_tab_mut();
+        match event {
+            EditorEvent::Pointer {
+                hit,
+                col,
+                kind,
+                mods,
+            } => {
+                let line = match hit {
+                    EditorHit::BufferPos { line, .. } => line,
+                    EditorHit::Gutter { line_idx, .. } => line_idx,
+                    _ => return Reaction::Redraw,
+                };
+                let col = if matches!(hit, EditorHit::Gutter { .. }) {
+                    0
+                } else {
+                    col
+                };
+                let pos = Pos::new(line, col);
+                match kind {
+                    PointerKind::Down(MouseButton::Left) if mods.shift => {
+                        tab.extend_selection_to(pos)
+                    }
+                    PointerKind::Down(MouseButton::Left) => tab.place_cursor(pos),
+                    PointerKind::Move => tab.extend_selection_to(pos),
+                    PointerKind::DoubleClick(MouseButton::Left) => {
+                        tab.select_word_at(pos, mods.shift)
+                    }
+                    _ => {}
+                }
+                Reaction::Redraw
+            }
+            EditorEvent::Wheel { dy, .. } if dy != 0.0 => {
+                tab.scroll_by(if dy > 0.0 { -3 } else { 3 });
+                Reaction::Redraw
+            }
+            _ => Reaction::Redraw,
+        }
+    }
+
+    /// Every key the shortcut chain and every other registered widget
+    /// left unclaimed: the same translation
+    /// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
+    /// applies for a `View`-hosted editor, done by hand here since
+    /// nothing in this app is `View`-hosted. Sets the editor's own
+    /// viewport size first, from the focused pane's own body rect
+    /// [`Self::render`] last painted it into (see [`Self::pane_frame`]),
+    /// so [`quadraui::app::EditorWidget::update`]'s own scroll-to-cursor
+    /// logic tracks the real rendered size — [`quadraui::app::EditorWidget::set_viewport_size`]'s
+    /// own doc names exactly this case ("a host that drives
+    /// `EditorInput`s with no viewport of their own").
+    fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers, backend: &dyn Backend) {
+        let pane = self.run.focused_pane;
+        if let Some(rect) = self.pane_frame.borrow().pane(pane).map(|p| p.editor_bounds) {
+            let rows = (rect.height / backend.line_height().max(1.0))
+                .floor()
+                .max(0.0) as usize;
+            let cols = (rect.width / backend.char_width().max(1.0))
+                .floor()
+                .max(0.0) as usize;
+            self.run
+                .active_tab_mut()
+                .editor
+                .set_viewport_size(rows, cols);
+        }
+        let tab = self.run.active_tab_mut();
+        tab.editor.update(EditorInput::key(key, modifiers));
+        tab.resync_line_endings();
     }
 }
 
@@ -1958,11 +2460,45 @@ fn show_error_dialog(backend: &mut dyn Backend, title: &str, body: String) {
         });
 }
 
+/// Rows `text` needs to show in full, word-wrapped at `cols` display
+/// columns — the same wrap math [`quadraui::primitives::text_display::cell_layout`]
+/// resolves a real [`TextDisplay`] paint against, run here with a
+/// generously tall probe rect purely to measure, never to paint.
+/// [`paint_notice`] uses this to size its rect so the real paint never
+/// needs to clip or scroll.
+fn notice_row_count(text: &str, cols: usize) -> usize {
+    let mut display = TextDisplay::new(WidgetId::new("quadpad:notice:measure"));
+    display.lines = vec![TextDisplayLine::plain(text.to_string())];
+    let probe = quadraui::primitives::text_display::cell_layout(
+        &display,
+        Rect::new(0.0, 0.0, cols.max(1) as f32, 1000.0),
+    );
+    probe
+        .layout
+        .visible_lines
+        .first()
+        .map(|line| (line.bounds.height.round() as usize).max(1))
+        .unwrap_or(1)
+}
+
+/// Paints one notice line above the split groups ([`RECOVERY_NOTICE`],
+/// [`settings_notice`] or [`EXTERNAL_CHANGE_WARNING`]) — `idx` keeps two
+/// notices shown at once from colliding on the same widget id. `rect`
+/// must already be tall enough for every wrapped row (see
+/// [`notice_row_count`]); `auto_scroll` is off so a line that still runs
+/// past `rect`'s bottom shows its start, not its end.
+fn paint_notice(backend: &mut dyn Backend, rect: Rect, idx: usize, text: &str) {
+    let mut display = TextDisplay::new(WidgetId::new(format!("quadpad:notice:{idx}")));
+    display.auto_scroll = false;
+    display.lines = vec![TextDisplayLine::plain(text.to_string())];
+    backend.draw_dyn(rect, &display, &());
+}
+
 impl AppLogic for QuadpadApp {
     type AreaId = ();
 
     fn setup(&mut self, backend: &mut dyn Backend) {
-        backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
+        backend.set_focus(Some(pane_editor_id(self.run.focused_pane)));
         // Ctrl+Shift+V (#16): registering it as a `Global` accelerator is
         // what makes it reach `Self::handle` as `UiEvent::Accelerator` at
         // all — `crate::runtime::preprocess_event`'s own built-in
@@ -2003,15 +2539,123 @@ impl AppLogic for QuadpadApp {
         }
     }
 
-    fn render(&self, backend: &mut dyn Backend, area: Self::AreaId) {
-        AppLogic::render(&self.run, backend, area);
+    /// Paints, top to bottom: every active notice (one row each — the
+    /// recovery/settings notices, then the focused pane's active tab's
+    /// own external-change warning), the split groups themselves (see
+    /// [`Self::pane_frame`]'s own doc for why this app paints `TabGroup`
+    /// and each pane's body by hand rather than through a `View` tree),
+    /// and the status bar. The find/replace overlay, when
+    /// [`FindState::visible`], paints last, as its own [`ScreenLayout`]
+    /// on top — [`ScreenLayout::draw`] only ever paints the surfaces
+    /// it's given, never clearing the rest of the frame, so it can't
+    /// disturb anything underneath.
+    fn render(&self, backend: &mut dyn Backend, _area: Self::AreaId) {
+        let viewport = backend.viewport();
+        let lh = backend.line_height();
+        let mut notices: Vec<&str> = Vec::new();
+        if let Some(notice) = self.run.recovery_notice {
+            notices.push(notice);
+        }
+        if let Some(notice) = self.run.settings_notice.as_deref() {
+            notices.push(notice);
+        }
+        if self.run.active_tab().conflict {
+            notices.push(EXTERNAL_CHANGE_WARNING);
+        }
+        let cols = (viewport.width / backend.char_width().max(1.0))
+            .floor()
+            .max(1.0) as usize;
+        let mut y = 0.0;
+        for (idx, notice) in notices.into_iter().enumerate() {
+            let height = notice_row_count(notice, cols) as f32 * lh;
+            paint_notice(
+                backend,
+                Rect::new(0.0, y, viewport.width, height),
+                idx,
+                notice,
+            );
+            y += height;
+        }
+
+        let status_rect = Rect::new(0.0, (viewport.height - lh).max(y), viewport.width, lh);
+        let group_rect = Rect::new(0.0, y, viewport.width, (status_rect.y - y).max(0.0));
+        let group = self.run.build_tab_group();
+        let painted = backend
+            .draw_dyn(group_rect, &group, &())
+            .downcast_ref::<TabGroupPrimitiveLayout>()
+            .cloned();
+
+        let mut frame = PaneFrame {
+            group_rect,
+            status_rect,
+            panes: Vec::new(),
+        };
+        if let Some(layout) = &painted {
+            // Each pane's own active tab paints its own body, at the rect
+            // `TabGroup` left for it — the same `content_bounds` contract
+            // `examples/common/tab_group_demo.rs` paints its own bodies
+            // through.
+            for (pane, pane_layout) in self.run.layout.panes().iter().zip(&layout.panes) {
+                let content = pane_layout.content_bounds;
+                let tab_id = pane.tabs[pane.active];
+                let tab = self
+                    .run
+                    .tab_by_id(tab_id)
+                    .expect("every pane's active tab is one of Scratchpad::tabs");
+                let (editor_bounds, preview_bounds) = if tab.preview_visible {
+                    let half = (content.width / 2.0).max(0.0);
+                    (
+                        Rect::new(content.x, content.y, half, content.height),
+                        Some(Rect::new(
+                            content.x + half,
+                            content.y,
+                            content.width - half,
+                            content.height,
+                        )),
+                    )
+                } else {
+                    (content, None)
+                };
+                if editor_bounds.width > 0.0 && editor_bounds.height > 0.0 {
+                    let mut descriptor = tab.editor.descriptor(editor_bounds);
+                    descriptor.id = pane_editor_id(pane.id);
+                    backend.draw_dyn(editor_bounds, &descriptor, &());
+                }
+                if let Some(preview_rect) = preview_bounds
+                    && preview_rect.width > 0.0
+                    && preview_rect.height > 0.0
+                {
+                    let preview = self.run.preview_descriptor(pane.id, tab);
+                    backend.draw_dyn(preview_rect, &preview, &());
+                }
+                frame.panes.push(CachedPane {
+                    id: pane.id,
+                    editor_bounds,
+                    preview_bounds,
+                });
+            }
+            // The drop overlay paints no text of its own: registering
+            // its zone is what makes the frame inventory attribute it
+            // while a tab drag hovers a drop zone — the same
+            // registration `examples/common/tab_group_demo.rs` does.
+            let overlay = quadraui::with_widget_states(|store| {
+                store
+                    .get(&group.id)
+                    .and_then(|state| state.downcast_ref::<TabGroupState>())
+                    .and_then(|state| group.drop_overlay(state, layout))
+            });
+            if let Some(overlay) = overlay {
+                backend.register_zone(WidgetId::new(DROP_OVERLAY_ZONE_ID), overlay.bounds());
+            }
+        }
+        *self.pane_frame.borrow_mut() = frame;
+
+        let status = self.run.status_bar_descriptor();
+        backend.draw_dyn(status_rect, &status, &());
+
         if !self.find.visible {
             return;
         }
-        // Painted as its own `ScreenLayout`, on top of whatever `Run`
-        // just drew — `ScreenLayout::draw` only ever paints the surfaces
-        // it's given, never clearing the rest of the frame, so this
-        // can't disturb the tab strip/editor/status bar underneath it.
         let mut panel = self.find.panel.clone();
         panel.group_bounds = self.find_group_bounds();
         let rect = panel.anchored_rect(backend, panel.group_bounds);
@@ -2024,8 +2668,44 @@ impl AppLogic for QuadpadApp {
         layer.draw(backend);
     }
 
-    fn frame_tree(&self, area: Self::AreaId) -> FrameTree {
-        let mut tree = AppLogic::frame_tree(&self.run, area);
+    /// Registers the `TabGroup`, every pane's own editor (and, where
+    /// open, preview) body, the status bar and the find/replace overlay
+    /// for routing — the rects [`Self::render`] last painted them into,
+    /// cached in [`Self::pane_frame`]/[`Self::find_rect`] since this has
+    /// no [`Backend`] of its own to lay `TabGroup` out again.
+    fn frame_tree(&self, _area: Self::AreaId) -> FrameTree {
+        let mut tree = FrameTree::new();
+        let frame = self.pane_frame.borrow();
+        tree.push(
+            WidgetId::new(TAB_GROUP_ID),
+            frame.group_rect,
+            Box::new(self.run.build_tab_group()),
+        );
+        for pane in &frame.panes {
+            let Some(p) = self.run.layout.pane(pane.id) else {
+                continue;
+            };
+            let Some(tab) = self.run.tab_by_id(p.tabs[p.active]) else {
+                continue;
+            };
+            tree.push(
+                pane_editor_id(pane.id),
+                pane.editor_bounds,
+                Box::new(tab.editor.descriptor(pane.editor_bounds)),
+            );
+            if let Some(preview_rect) = pane.preview_bounds {
+                tree.push(
+                    pane_preview_id(pane.id),
+                    preview_rect,
+                    Box::new(self.run.preview_descriptor(pane.id, tab)),
+                );
+            }
+        }
+        tree.push(
+            WidgetId::new(STATUS_BAR_ID),
+            frame.status_rect,
+            Box::new(self.run.status_bar_descriptor()),
+        );
         if self.find.visible {
             tree.push(
                 self.find.panel.id,
@@ -2037,109 +2717,123 @@ impl AppLogic for QuadpadApp {
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
-        let restore_focus = moves_focus_off_editor(&event);
-        // `WindowClose` dispatch must flush before the event even
-        // reaches `self.run` — see the comment on the `flush_now` call
-        // below for why the real runners never run `Drop`, which makes
-        // this the only place left that can still save synchronously
-        // before the window actually closes.
+        // `WindowClose` dispatch must flush before anything below even
+        // runs — see the comment on the `flush` call below for why the
+        // real runners never run `Drop`, which makes this the only
+        // place left that can still save synchronously before the
+        // window actually closes.
         let is_window_close = matches!(event, UiEvent::WindowClose);
-        let before = self.store.as_ref().map(|_| self.run.snapshot());
-        let reaction = if let UiEvent::FindReplace(id, fr_event) = event {
-            if id == self.find.panel.id {
+        // `Scratchpad::snapshot` alone misses a pane split/move/merge or
+        // a divider drag — none of those touch a tab's text, order or
+        // active index. The layout is cloned alongside it so that
+        // mutation also moves the debounce deadline, same as any other
+        // edit (`tests/splits.rs`'s `a_divider_drag_survives_a_restart_
+        // with_no_other_edit` is the regression this guards).
+        let before = self
+            .store
+            .as_ref()
+            .map(|_| (self.run.snapshot(), self.run.layout.clone()));
+        let reaction = match event {
+            UiEvent::FindReplace(id, fr_event) if id == self.find.panel.id => {
                 self.handle_find_replace(fr_event, backend);
                 Reaction::Redraw
-            } else {
-                AppLogic::handle(&mut self.run, UiEvent::FindReplace(id, fr_event), backend)
             }
-        } else if let UiEvent::KeyPressed {
-            key,
-            modifiers,
-            repeat,
-        } = event
-        {
-            match self
+            UiEvent::TabGroup(_, intent) => self.handle_tab_group_event(intent, backend),
+            UiEvent::Editor(id, editor_event) => {
+                self.handle_editor_event(id, editor_event, backend)
+            }
+            UiEvent::TextDisplay(id, TextDisplayEvent::Scrolled { new_offset }) => {
+                match self
+                    .pane_for_preview_id(id)
+                    .and_then(|pane| self.run.layout.pane(pane).map(|p| p.tabs[p.active]))
+                {
+                    Some(tab_id) => {
+                        if let Some(tab) = self.run.tab_by_id_mut(tab_id) {
+                            tab.preview_scroll = new_offset;
+                        }
+                        Reaction::Redraw
+                    }
+                    None => Reaction::Continue,
+                }
+            }
+            UiEvent::KeyPressed {
+                key,
+                modifiers,
+                repeat: _,
+            } => match self
                 .close_shortcut(&key, modifiers, backend)
                 .or_else(|| self.file_shortcut(&key, modifiers, backend))
                 .or_else(|| self.find_shortcut(&key, modifiers, backend))
                 .or_else(|| self.zoom_shortcut(&key, modifiers, backend))
                 .or_else(|| self.goto_line_shortcut(&key, modifiers))
                 .or_else(|| self.datetime_shortcut(&key, modifiers))
+                .or_else(|| self.tab_shortcut(&key, modifiers))
             {
                 Some(reaction) => reaction,
-                None => AppLogic::handle(
-                    &mut self.run,
-                    UiEvent::KeyPressed {
-                        key,
-                        modifiers,
-                        repeat,
-                    },
-                    backend,
-                ),
+                // Every shortcut above declined, and nothing else
+                // registered in `Self::frame_tree` claimed it either
+                // (`TabGroup`/the status bar take no keys of their own;
+                // `FindReplacePanel` would have arrived as its own
+                // `UiEvent::FindReplace` above instead, ahead of ever
+                // reaching here, while it's focused): the focused pane's
+                // own editor gets it.
+                None => {
+                    self.forward_key_to_editor(key, modifiers, backend);
+                    Reaction::Redraw
+                }
+            },
+            UiEvent::CharTyped(c) => {
+                self.forward_key_to_editor(Key::Char(c), Modifiers::default(), backend);
+                Reaction::Redraw
             }
-        } else if let UiEvent::TabBar(id, TabBarEvent::TabClosed { index }) = event {
-            // A click on a *modified* tab's close button needs the same
-            // save prompt Ctrl+W gets from `Self::close_shortcut` — ahead
-            // of `Scratchpad::close_tab`'s own silent refusal, for the
-            // same reason that shortcut intercepts ahead of
-            // `Scratchpad::global_shortcut`. A clean tab (or one that
-            // turns out not to exist) falls straight through to
-            // `Scratchpad`'s own unconditional `TabClosed` handling,
-            // unchanged from before this prompt existed.
-            if id == WidgetId::new(TAB_BAR_ID) && self.run.tab_is_modified(index) {
-                self.request_close_tab(index, backend)
-            } else {
-                AppLogic::handle(
-                    &mut self.run,
-                    UiEvent::TabBar(id, TabBarEvent::TabClosed { index }),
-                    backend,
-                )
-            }
-        } else if matches!(
-            &event,
             UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
-                if *id == WidgetId::new(STATUS_BAR_ID) && *seg_id == WidgetId::new(KEYMAP_ACTION_ID)
-        ) {
-            self.toggle_keymap();
-            Reaction::Redraw
-        } else if matches!(
-            &event,
-            UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID
-        ) {
-            // Ctrl+Shift+V (#16) — see `Self::setup`'s registration for
-            // why this arrives as `Accelerator`, never a raw `KeyPressed`.
-            self.run.toggle_preview();
-            Reaction::Redraw
-        } else if let UiEvent::OpenRequested { files, .. } = event {
-            // `urls` is ignored — quadpad opens files, not links. A
-            // second launch forwarding its own `argv` here is what
-            // "activates it" instead of duplicating it: each already-open
-            // path just activates its existing tab via `open_path`.
-            for path in files {
-                self.open_path(path, backend);
+                if id == WidgetId::new(STATUS_BAR_ID) =>
+            {
+                if seg_id == WidgetId::new(KEYMAP_ACTION_ID) {
+                    self.toggle_keymap();
+                } else if seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) {
+                    let tab = self.run.active_tab_mut();
+                    let next = tab.line_endings.default_ending().next();
+                    tab.line_endings.convert_to(next);
+                }
+                Reaction::Redraw
             }
-            Reaction::Redraw
-        } else if matches!(event, UiEvent::WindowFocused(true)) {
-            // The window regained focus: check every file-backed tab
-            // against its own file now, rather than on some polling
-            // cadence — see `Tab::check_external_change` for what each
-            // tab does with what it finds.
-            self.run.check_external_changes();
-            self.reload_settings();
-            Reaction::Redraw
-        } else {
-            AppLogic::handle(&mut self.run, event, backend)
+            UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID => {
+                // Ctrl+Shift+V (#16) — see `Self::setup`'s registration
+                // for why this arrives as `Accelerator`, never a raw
+                // `KeyPressed`.
+                self.run.toggle_preview();
+                Reaction::Redraw
+            }
+            UiEvent::OpenRequested { files, .. } => {
+                // `urls` is ignored — quadpad opens files, not links. A
+                // second launch forwarding its own `argv` here is what
+                // "activates it" instead of duplicating it: each
+                // already-open path just activates its existing tab via
+                // `open_path`.
+                for path in files {
+                    self.open_path(path, backend);
+                }
+                Reaction::Redraw
+            }
+            UiEvent::WindowFocused(true) => {
+                // The window regained focus: check every file-backed tab
+                // against its own file now, rather than on some polling
+                // cadence — see `Tab::check_external_change` for what
+                // each tab does with what it finds.
+                self.run.check_external_changes();
+                self.reload_settings();
+                Reaction::Redraw
+            }
+            _ => Reaction::Continue,
         };
-        if restore_focus {
-            backend.set_focus(Some(WidgetId::new(EDITOR_ID)));
-        }
         if let Some(before) = before {
             // Only the document, cursor, scroll or tab set moving the
             // debounce deadline — not every `UiEvent` (mouse motion,
             // focus changes, resizes) — keeps a quiet window from
             // pushing the save out indefinitely while still catching
             // every real edit.
-            if self.run.snapshot() != before {
+            if (self.run.snapshot(), self.run.layout.clone()) != before {
                 self.debounce.mark_dirty(Instant::now());
             }
         }
@@ -2164,24 +2858,19 @@ impl AppLogic for QuadpadApp {
     /// have — so a save happens promptly after the user stops typing
     /// rather than waiting on a backend's own idle-poll cadence (up to
     /// 250ms longer per [`AppLogic::tick`]'s own doc table).
-    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
-        let reaction = AppLogic::tick(&mut self.run, backend);
+    fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
         if self.store.is_none() {
-            return reaction;
+            return Reaction::Continue;
         }
         let now = Instant::now();
         if self.debounce.should_flush(now) {
             self.flush();
-            return reaction;
+            return Reaction::Continue;
         }
         match self.debounce.remaining(now) {
-            Some(remaining) => reaction.merge(Reaction::RedrawAfter(remaining)),
-            None => reaction,
+            Some(remaining) => Reaction::RedrawAfter(remaining),
+            None => Reaction::Continue,
         }
-    }
-
-    fn extra_tab_stops(&self, area: Self::AreaId) -> Vec<(WidgetId, Rect)> {
-        AppLogic::extra_tab_stops(&self.run, area)
     }
 }
 
@@ -2207,6 +2896,20 @@ mod tests {
             crate::encoding::decode(text.as_bytes()).unwrap(),
             KeymapSetting::Vscode,
         )
+    }
+
+    /// A notice longer than the viewport's width still shows its opening
+    /// words at the top row: [`TextDisplay`] always word-wraps an
+    /// over-long line, and [`paint_notice`] turns off `auto_scroll` so a
+    /// one-row rect shows the wrapped line's first row rather than
+    /// auto-scrolling to its last.
+    #[test]
+    fn a_conflict_notice_wider_than_the_viewport_still_shows_its_start() {
+        use quadraui::testing::ConformanceDriver;
+        let mut app = QuadpadApp::new();
+        app.run.active_tab_mut().conflict = true;
+        let tui = quadraui::tui::testing::TuiDriver::new(app, 120, 20);
+        assert!(tui.screen_has("changed on disk since you opened it"));
     }
 
     #[test]
@@ -2471,7 +3174,7 @@ mod tests {
             crate::encoding::decode(b"content").unwrap(),
         );
         assert_eq!(pad.tabs.len(), 2);
-        assert_eq!(pad.active, 1);
+        assert_eq!(pad.active_tab_id(), 1);
         assert_eq!(pad.active_tab().editor.text(), "content");
         assert_eq!(pad.active_tab().display_name(), "opened.txt");
     }
@@ -2482,14 +3185,14 @@ mod tests {
         // backend) doesn't panic; the black-box tests under `tests/`
         // exercise the real behaviour through `TuiDriver`/`GtkDriver`.
         let app = QuadpadApp::new();
-        let _ = AppLogic::frame_tree(&app, ());
+        let _ = app.run.build_tab_group();
     }
 
     #[test]
     fn new_scratchpad_has_one_clean_tab() {
         let pad = Scratchpad::new(KeymapSetting::Vscode);
         assert_eq!(pad.tabs.len(), 1);
-        assert_eq!(pad.active, 0);
+        assert_eq!(pad.active_tab_id(), 0);
         assert!(!pad.active_tab().is_modified());
     }
 
@@ -2498,7 +3201,7 @@ mod tests {
         let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_tab();
         assert_eq!(pad.tabs.len(), 2);
-        assert_eq!(pad.active, 1);
+        assert_eq!(pad.active_tab_id(), 1);
         assert_eq!(pad.active_tab().editor.text(), "");
     }
 
@@ -2515,7 +3218,11 @@ mod tests {
 
         assert!(pad.close_tab(0), "an unmodified tab closes");
         assert_eq!(pad.tabs.len(), 1);
-        assert_eq!(pad.active, 0);
+        assert_eq!(
+            pad.active_tab_id(),
+            1,
+            "the still-modified tab stays active once its neighbour closes"
+        );
     }
 
     #[test]
@@ -2539,7 +3246,6 @@ mod tests {
             "the only tab must still report as closed"
         );
         assert_eq!(pad.tabs.len(), 1, "quadpad always keeps one tab open");
-        assert_eq!(pad.active, 0);
         assert!(
             !pad.active_tab().is_modified(),
             "the reset tab must be a fresh, unmodified one"
@@ -2549,6 +3255,11 @@ mod tests {
             pad.tabs[0].id, original_id,
             "the reset tab must be a genuinely new tab, not the old one left in place"
         );
+        assert_eq!(
+            pad.active_tab_id(),
+            pad.tabs[0].id,
+            "the reset tab must be the one left active"
+        );
     }
 
     #[test]
@@ -2556,15 +3267,17 @@ mod tests {
         let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         pad.open_tab();
         pad.open_tab();
-        assert_eq!(pad.active, 2);
+        assert_eq!(pad.active_tab_id(), 2);
         pad.cycle(1);
         assert_eq!(
-            pad.active, 0,
+            pad.active_tab_id(),
+            0,
             "cycling past the last tab wraps to the first"
         );
         pad.cycle(-1);
         assert_eq!(
-            pad.active, 2,
+            pad.active_tab_id(),
+            2,
             "cycling before the first tab wraps to the last"
         );
     }
@@ -2573,10 +3286,12 @@ mod tests {
     fn typing_enter_grows_the_tracked_line_breaks() {
         let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         assert_eq!(pad.active_tab().line_endings.observed().len(), 0);
-        pad.update(ScratchpadMsg::Editor(EditorInput::key(
+        let tab = pad.active_tab_mut();
+        tab.editor.update(EditorInput::key(
             Key::Named(quadraui::NamedKey::Enter),
             Modifiers::default(),
-        )));
+        ));
+        tab.resync_line_endings();
         assert_eq!(
             pad.active_tab().line_endings.observed().len(),
             1,
@@ -2588,7 +3303,9 @@ mod tests {
     fn cycle_line_ending_message_converts_the_active_tab() {
         let mut pad = Scratchpad::new(KeymapSetting::Vscode);
         let before = pad.active_tab().line_endings.summary();
-        pad.update(ScratchpadMsg::CycleLineEnding);
+        let tab = pad.active_tab_mut();
+        let next = tab.line_endings.default_ending().next();
+        tab.line_endings.convert_to(next);
         let after = pad.active_tab().line_endings.summary();
         assert_ne!(before, after, "cycling should change the summary");
     }

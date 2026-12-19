@@ -33,10 +33,36 @@
 
 use std::path::Path;
 
-use quadpad_core::{QuadpadApp, TAB_BAR_ID};
+use quadpad_core::{QuadpadApp, TAB_GROUP_ID};
+use quadraui::primitive::painted_sub_center;
+use quadraui::primitives::tab_bar::TabBarSubPart;
 use quadraui::testing::ConformanceDriver;
 use quadraui::tui::testing::TuiDriver;
-use quadraui::{Key, Modifiers, NamedKey, UiEvent, WidgetId};
+use quadraui::{Key, Modifiers, NamedKey, TabGroupSubPart, UiEvent, WidgetId};
+
+/// Center of tab `idx`'s body (or, through [`tab_close_center`], close
+/// button) in pane 0's own strip — every test in this file has exactly
+/// one pane. `TabGroup` paints every pane's strip through a direct
+/// (non-widget-contract) `Primitive::paint` call on that pane's own
+/// `TabBar`, so the painted-layout record keys this by the *group's*
+/// id plus a [`TabGroupSubPart::Strip`] sub-target rather than a
+/// separate id of the strip's own — see
+/// [`quadraui::TabGroup::sub_regions`]'s doc.
+fn tab_center(idx: usize) -> Option<(f32, f32)> {
+    painted_sub_center(
+        &WidgetId::new(TAB_GROUP_ID),
+        TabGroupSubPart::Strip(0, TabBarSubPart::Tab(idx)).sub_target(),
+    )
+}
+
+/// The close button of tab `idx` in pane 0's own strip — see
+/// [`tab_center`]'s doc.
+fn tab_close_center(idx: usize) -> Option<(f32, f32)> {
+    painted_sub_center(
+        &WidgetId::new(TAB_GROUP_ID),
+        TabGroupSubPart::Strip(0, TabBarSubPart::TabClose(idx)).sub_target(),
+    )
+}
 
 const COLS: u16 = 120;
 const ROWS: u16 = 20;
@@ -264,9 +290,7 @@ fn clicking_a_modified_tabs_close_button_shows_the_same_prompt() {
     tui.type_text("edited");
     assert!(tui.screen_has("●"), "sanity: the tab should be modified");
 
-    let (x, y) = tui
-        .tab_close_center(&WidgetId::new(TAB_BAR_ID), 0)
-        .expect("the only tab's close button is painted");
+    let (x, y) = tab_close_center(0).expect("the only tab's close button is painted");
     tui.queue_dialog_events(choose_cancel());
     tui.click(x, y);
 
@@ -383,9 +407,7 @@ fn cancel_on_an_inactive_tabs_close_button_restores_the_previously_active_tab() 
         "sanity: the first tab should still be modified"
     );
 
-    let (x, y) = tui
-        .tab_close_center(&WidgetId::new(TAB_BAR_ID), 0)
-        .expect("the first tab's close button is painted");
+    let (x, y) = tab_close_center(0).expect("the first tab's close button is painted");
     tui.queue_dialog_events(choose_cancel());
     tui.click(x, y);
 
@@ -396,9 +418,7 @@ fn cancel_on_an_inactive_tabs_close_button_restores_the_previously_active_tab() 
         tui.screen()
     );
 
-    let (tab_x, tab_y) = tui
-        .tab_center(&WidgetId::new(TAB_BAR_ID), 0)
-        .expect("the first tab is painted");
+    let (tab_x, tab_y) = tab_center(0).expect("the first tab is painted");
     tui.click(tab_x, tab_y);
     assert!(
         tui.screen_has("first tab text"),

@@ -22,12 +22,15 @@
 //! so a restart restores every pane's tree position, tab list and
 //! active tab.
 //!
-//! `#[allow(dead_code)]`: this slice is the data model and its
-//! persistence only — no `QuadpadApp`/`Scratchpad` wiring or quadraui
-//! compose-widget rendering yet, so nothing outside this module's own
-//! `#[cfg(test)]` block calls most of this API today. A sibling slice
-//! wires splitting, dragging and rendering up to it.
-#![allow(dead_code)]
+//! [`crate::app`] renders this tree through quadraui's `TabGroup`: every
+//! frame it reads [`PaneLayout::panes`] (pane order) and
+//! [`PaneLayout::shape`] (the split tree, pane order as leaves) to build
+//! a fresh `TabGroup` descriptor, and translates the `TabGroup` intents
+//! that come back — a divider drag, a tab drop's `TabDropInstruction` —
+//! into [`PaneLayout::set_divider_ratio`], [`PaneLayout::move_tab`] and
+//! [`PaneLayout::split_tab_into`] calls against this tree, which stays
+//! the single source of truth; the `TabGroup` itself is rebuilt from it
+//! rather than kept as its own state.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +40,18 @@ use serde::{Deserialize, Serialize};
 /// same guarantee [`crate::app::Scratchpad::next_id`] gives tab ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct PaneId(u64);
+
+impl PaneId {
+    /// A stable, display-free key for this pane — [`crate::app`] uses it
+    /// to build a widget id for the pane's editor body that survives a
+    /// pre-order reshuffle (a split or close elsewhere in the tree), the
+    /// same stability [`PaneId`] itself promises across
+    /// [`PaneLayout::split_pane`]/[`PaneLayout::move_tab`]/
+    /// [`PaneLayout::close_tab`].
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+}
 
 /// Which axis a [`PaneLayout`] split divides along — same convention as
 /// quadraui's `SplitDirection`: `Horizontal` is side-by-side (left and
@@ -223,6 +238,69 @@ impl Node {
             None => first.remove_pane(target) || second.remove_pane(target),
         }
     }
+
+    /// This node as a [`LayoutShape`] — [`PaneLayout::shape`]'s recursion.
+    fn shape(&self) -> LayoutShape {
+        match self {
+            Node::Leaf(pane) => LayoutShape::Leaf(pane.id),
+            Node::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => LayoutShape::Split {
+                direction: *direction,
+                ratio: *ratio,
+                first: Box::new(first.shape()),
+                second: Box::new(second.shape()),
+            },
+        }
+    }
+
+    /// Sets the `index`th `Split` found in pre-order to `ratio` —
+    /// mirroring quadraui's `SplitTree::ratio_at_index` addressing.
+    /// Returns `false`, leaving the tree unchanged, if there's no such
+    /// split.
+    fn set_ratio_at(&mut self, index: usize, ratio: f32) -> bool {
+        let mut remaining = index;
+        self.set_split_ratio(&mut remaining, ratio)
+    }
+
+    fn set_split_ratio(&mut self, remaining: &mut usize, ratio: f32) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Split {
+                ratio: slot,
+                first,
+                second,
+                ..
+            } => {
+                if *remaining == 0 {
+                    *slot = ratio;
+                    return true;
+                }
+                *remaining -= 1;
+                first.set_split_ratio(remaining, ratio) || second.set_split_ratio(remaining, ratio)
+            }
+        }
+    }
+}
+
+/// [`PaneLayout::shape`]'s pure mirror of its tree — the same
+/// `Leaf`/`Split` shape as [`Node`], but every leaf is a bare [`PaneId`]
+/// rather than a whole [`Pane`], since a caller building a `TabGroup`
+/// (or any other rendering of the tree) only ever needs to know where
+/// each pane sits, not its tabs again — [`PaneLayout::panes`] already
+/// hands those over, in the same pre-order this walks.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LayoutShape {
+    Leaf(PaneId),
+    Split {
+        direction: SplitDirection,
+        ratio: f32,
+        first: Box<LayoutShape>,
+        second: Box<LayoutShape>,
+    },
 }
 
 /// The pane tree for one window's editor area: a root [`Node`] plus the
@@ -274,6 +352,55 @@ impl PaneLayout {
         self.root.find_tab(tab_id)
     }
 
+    /// This tree's shape, pure — see [`LayoutShape`]'s doc. A caller
+    /// rendering through quadraui's `TabGroup` pairs this with
+    /// [`Self::panes`] (same pre-order) to map each [`LayoutShape::Leaf`]
+    /// to the pane index `TabGroup::from_layout`'s own `GroupLayout`
+    /// wants.
+    pub fn shape(&self) -> LayoutShape {
+        self.root.shape()
+    }
+
+    /// Sets the `index`th divider found in pre-order to `ratio` —
+    /// [`crate::app`]'s response to `TabGroupEvent::DividerResized`.
+    /// Returns `false`, leaving the layout unchanged, if there's no such
+    /// divider.
+    pub fn set_divider_ratio(&mut self, index: usize, ratio: f32) -> bool {
+        self.root.set_ratio_at(index, ratio)
+    }
+
+    /// Inserts a tab new to this layout — one [`crate::app::Scratchpad`]
+    /// just created or opened, never a tab already open elsewhere (see
+    /// [`Self::move_tab`] for that) — into `pane` at `position` (clamped
+    /// to the pane's new length, `Vec::insert`'s own convention), making
+    /// it `pane`'s active tab. Returns `false`, leaving the layout
+    /// unchanged, if `pane` doesn't exist.
+    pub fn insert_tab(&mut self, pane: PaneId, position: usize, tab_id: u64) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else {
+            return false;
+        };
+        p.insert_tab(position, tab_id);
+        true
+    }
+
+    /// Makes `tab_id` the active tab of `pane`, if both exist and
+    /// `tab_id` is one of `pane`'s own tabs — a click on an already-open
+    /// tab, as opposed to [`Self::move_tab`]'s reorder/merge (`tab_id`
+    /// moving pane) or [`Self::insert_tab`] (a tab new to the layout).
+    /// Returns `false`, leaving the layout unchanged, otherwise.
+    pub fn activate_tab(&mut self, pane: PaneId, tab_id: u64) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else {
+            return false;
+        };
+        match p.tabs.iter().position(|&t| t == tab_id) {
+            Some(idx) => {
+                p.active = idx;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Splits `pane` along `direction`, moving `tab_id` — which must be
     /// one of `pane`'s own tabs — into a brand new sibling pane.
     /// `new_first` puts the new pane on the `first` (left/top) side of
@@ -304,6 +431,57 @@ impl PaneLayout {
         debug_assert!(
             replaced,
             "pane resolved just above must still be a leaf at the same id"
+        );
+        Some(new_id)
+    }
+
+    /// [`Self::split_pane`]'s general form — the one
+    /// `TabDropInstruction::SplitToNewPane` needs, since the tab a drag
+    /// drops on a pane's edge is usually open in some *other* pane, not
+    /// `target` itself. Moves `tab_id` out of wherever it is now (same
+    /// collapse-if-emptied rule as [`Self::move_tab`]) and splits
+    /// `target`'s leaf along `direction` into a new sibling holding it;
+    /// `new_first` puts the new pane first (left/top), same convention
+    /// as [`Self::split_pane`]. Falls through to that single-pane case
+    /// when `tab_id` is already one of `target`'s own tabs, since
+    /// splitting a pane off itself is the one case removing the tab
+    /// first would leave `target` with nothing to split. Returns the new
+    /// pane's id, or `None` — leaving the layout unchanged — if `tab_id`
+    /// isn't open anywhere or `target` doesn't exist.
+    pub fn split_tab_into(
+        &mut self,
+        target: PaneId,
+        tab_id: u64,
+        direction: SplitDirection,
+        new_first: bool,
+    ) -> Option<PaneId> {
+        let source = self.find_tab(tab_id)?;
+        if source == target {
+            return self.split_pane(target, tab_id, direction, new_first);
+        }
+        self.root.pane(target)?;
+        {
+            let s = self
+                .root
+                .pane_mut(source)
+                .expect("found by find_tab just above");
+            s.remove_tab(tab_id);
+        }
+        let source_emptied = self
+            .root
+            .pane(source)
+            .is_some_and(|pane| pane.tabs.is_empty());
+        if source_emptied {
+            self.root.remove_pane(source);
+        }
+        let new_id = self.alloc_pane_id();
+        let mut new_pane = Some(Pane::new(new_id, vec![tab_id], 0));
+        let replaced = self
+            .root
+            .split_leaf(target, &mut new_pane, direction, new_first);
+        debug_assert!(
+            replaced,
+            "target, checked to exist just above, can't have been removed by removing tab_id from a different pane"
         );
         Some(new_id)
     }
@@ -610,5 +788,156 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let restored: PaneLayout = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, layout);
+    }
+
+    #[test]
+    fn shape_mirrors_the_tree_with_bare_pane_ids_as_leaves() {
+        let mut layout = PaneLayout::new(vec![1, 2], 0);
+        let root = layout.panes()[0].id;
+        assert_eq!(layout.shape(), LayoutShape::Leaf(root));
+
+        let right = layout
+            .split_pane(root, 2, SplitDirection::Horizontal, false)
+            .unwrap();
+        assert_eq!(
+            layout.shape(),
+            LayoutShape::Split {
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                first: Box::new(LayoutShape::Leaf(root)),
+                second: Box::new(LayoutShape::Leaf(right)),
+            }
+        );
+    }
+
+    /// Every `Split`'s ratio in `shape`, pre-order — this test's own way
+    /// to inspect [`PaneLayout::set_divider_ratio`]'s effect with no
+    /// public getter of its own to call.
+    fn ratios(shape: &LayoutShape) -> Vec<f32> {
+        match shape {
+            LayoutShape::Leaf(_) => Vec::new(),
+            LayoutShape::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let mut out = vec![*ratio];
+                out.extend(ratios(first));
+                out.extend(ratios(second));
+                out
+            }
+        }
+    }
+
+    #[test]
+    fn set_divider_ratio_changes_the_nth_split_found_in_pre_order() {
+        let mut layout = PaneLayout::new(vec![1, 2, 3], 0);
+        let root = layout.panes()[0].id;
+        let a = layout
+            .split_pane(root, 2, SplitDirection::Horizontal, true)
+            .unwrap();
+        // Split(H, a, Split(V, b, root)) — divider 0 is the outer split,
+        // divider 1 is the inner one.
+        layout
+            .split_pane(root, 3, SplitDirection::Vertical, true)
+            .unwrap();
+
+        assert_eq!(ratios(&layout.shape()), vec![0.5, 0.5]);
+        assert!(layout.set_divider_ratio(0, 0.25));
+        assert_eq!(ratios(&layout.shape()), vec![0.25, 0.5]);
+        assert!(layout.set_divider_ratio(1, 0.75));
+        assert_eq!(ratios(&layout.shape()), vec![0.25, 0.75]);
+        assert!(
+            !layout.set_divider_ratio(2, 0.9),
+            "only two dividers exist in a 3-pane tree"
+        );
+        assert_eq!(ids(&layout)[0], a, "ratio changes don't reshape the tree");
+    }
+
+    #[test]
+    fn insert_tab_adds_a_new_tab_and_activates_it() {
+        let mut layout = PaneLayout::new(vec![1, 2], 0);
+        let root = layout.panes()[0].id;
+        assert!(layout.insert_tab(root, 1, 99));
+        let pane = layout.pane(root).unwrap();
+        assert_eq!(pane.tabs, vec![1, 99, 2]);
+        assert_eq!(pane.active, 1);
+        assert!(!layout.insert_tab(PaneId(404), 0, 1));
+    }
+
+    #[test]
+    fn activate_tab_switches_a_panes_active_tab() {
+        let mut layout = PaneLayout::new(vec![1, 2, 3], 0);
+        let root = layout.panes()[0].id;
+        assert!(layout.activate_tab(root, 3));
+        assert_eq!(layout.pane(root).unwrap().active, 2);
+        assert!(
+            !layout.activate_tab(root, 99),
+            "99 isn't one of root's tabs"
+        );
+    }
+
+    #[test]
+    fn split_tab_into_moves_a_tab_from_a_different_pane_to_split_the_target() {
+        let mut layout = PaneLayout::new(vec![1, 2, 3], 0);
+        let root = layout.panes()[0].id;
+        let right = layout
+            .split_pane(root, 3, SplitDirection::Horizontal, false)
+            .unwrap();
+        assert_eq!(layout.pane(root).unwrap().tabs, vec![1, 2]);
+
+        // Drop tab 1 (open in `root`) onto `right`'s edge: splits
+        // `right`, not `root` — `root` only loses the tab.
+        let new_id = layout
+            .split_tab_into(right, 1, SplitDirection::Vertical, true)
+            .expect("tab 1 is open in root, right exists");
+
+        assert_eq!(layout.pane(root).unwrap().tabs, vec![2]);
+        assert_eq!(layout.pane(new_id).unwrap().tabs, vec![1]);
+        assert_eq!(layout.pane(right).unwrap().tabs, vec![3]);
+        assert_eq!(layout.pane_count(), 3);
+    }
+
+    #[test]
+    fn split_tab_into_falls_back_to_split_pane_for_the_same_pane() {
+        let mut layout = PaneLayout::new(vec![1, 2], 0);
+        let root = layout.panes()[0].id;
+        let new_id = layout
+            .split_tab_into(root, 2, SplitDirection::Horizontal, false)
+            .unwrap();
+        assert_eq!(layout.pane(root).unwrap().tabs, vec![1]);
+        assert_eq!(layout.pane(new_id).unwrap().tabs, vec![2]);
+    }
+
+    #[test]
+    fn split_tab_into_collapses_an_emptied_source_pane() {
+        let mut layout = PaneLayout::new(vec![1, 2], 0);
+        let root = layout.panes()[0].id;
+        let right = layout
+            .split_pane(root, 2, SplitDirection::Horizontal, false)
+            .unwrap();
+        // `right` holds only tab 2 — dropping it on `root`'s edge must
+        // collapse `right` away rather than leave it empty.
+        let new_id = layout
+            .split_tab_into(root, 2, SplitDirection::Vertical, false)
+            .unwrap();
+        assert_eq!(layout.pane(right), None);
+        assert_eq!(layout.pane_count(), 2);
+        assert_eq!(layout.pane(new_id).unwrap().tabs, vec![2]);
+    }
+
+    #[test]
+    fn split_tab_into_refuses_an_unknown_tab_or_target() {
+        let mut layout = PaneLayout::new(vec![1, 2], 0);
+        let root = layout.panes()[0].id;
+        assert_eq!(
+            layout.split_tab_into(root, 99, SplitDirection::Horizontal, true),
+            None
+        );
+        assert_eq!(
+            layout.split_tab_into(PaneId(404), 1, SplitDirection::Horizontal, true),
+            None
+        );
     }
 }

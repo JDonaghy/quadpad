@@ -31,8 +31,8 @@ use crate::encoding::{Encoding, LineEnding, LineEndings};
 use crate::layout::PaneLayout;
 
 /// Bumped whenever [`PersistedIndex`]'s shape changes in a way that adds
-/// new data for an older [`Store::load`] to read. [`Store::save`] and
-/// [`Store::save_with_layout`] always write this current version.
+/// new data for an older [`Store::load`] to read.
+/// [`Store::save_with_layout`] always writes this current version.
 ///
 /// [`Store::load`] accepts any version from `1` up to this one: every
 /// field added since version `1` — [`PersistedIndex::layout`] included —
@@ -56,8 +56,8 @@ pub(crate) const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 /// that marks state dirty) can lose.
 pub(crate) const SAVE_MAX_WAIT: Duration = Duration::from_secs(5);
 
-/// One tab to persist, owned rather than borrowed: [`Store::save`] is
-/// called from a debounced tick, well after the moment the data was
+/// One tab to persist, owned rather than borrowed: [`Store::save_with_layout`]
+/// is called from a debounced tick, well after the moment the data was
 /// read off the live `Tab`, so there is nothing left to borrow from by
 /// then.
 #[derive(PartialEq)]
@@ -120,12 +120,9 @@ pub(crate) struct Loaded {
     /// The saved pane tree, if the index named one — `None` when no
     /// split had happened as of the last save, or when `index_recovered`
     /// is `true` (nothing to recover a layout from in that case either).
-    ///
-    /// `#[allow(dead_code)]`: nothing reads this outside this module's
-    /// own tests yet — `QuadpadApp`/`Scratchpad` don't construct a
-    /// `PaneLayout` to save in the first place. A sibling slice wires
-    /// split editor groups up to both ends of this field.
-    #[allow(dead_code)]
+    /// [`crate::app::Scratchpad::from_restored`] falls back to one pane
+    /// holding every tab when this doesn't name exactly the tabs that
+    /// came back.
     pub layout: Option<PaneLayout>,
 }
 
@@ -150,17 +147,6 @@ impl Store {
 
     fn buffer_path(&self, id: u64) -> PathBuf {
         self.buffers_dir().join(format!("{id}.txt"))
-    }
-
-    /// Writes every tab in `tabs`, the active index and the next id to
-    /// hand out — see the module doc for the layout and atomicity
-    /// guarantee. Best-effort: an I/O failure partway through (disk
-    /// full, permissions) is swallowed rather than panicking a running
-    /// editor over a persistence hiccup — the next successful save
-    /// still catches up, and nothing in this call corrupts what was
-    /// there before it (every write lands via a rename, never in place).
-    pub fn save(&self, tabs: &[PendingTab], active: usize, next_id: u64) {
-        self.save_with_layout(tabs, active, next_id, None);
     }
 
     /// Same as [`Self::save`], but also persists `layout` — every
@@ -593,7 +579,7 @@ mod tests {
     fn save_then_load_round_trips_text_order_and_active_tab() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "first"), pending(1, "second")], 1, 2);
+        store.save_with_layout(&[pending(0, "first"), pending(1, "second")], 1, 2, None);
 
         let loaded = store.load();
         assert!(!loaded.index_recovered);
@@ -621,7 +607,7 @@ mod tests {
     fn a_corrupt_index_still_recovers_every_buffers_text_with_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "alpha"), pending(1, "beta")], 1, 2);
+        store.save_with_layout(&[pending(0, "alpha"), pending(1, "beta")], 1, 2, None);
 
         fs::write(dir.path().join(INDEX_FILE), b"not json at all").unwrap();
 
@@ -638,7 +624,7 @@ mod tests {
     fn an_index_from_a_newer_format_version_recovers_from_buffers_like_a_corrupt_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "alpha"), pending(1, "beta")], 1, 2);
+        store.save_with_layout(&[pending(0, "alpha"), pending(1, "beta")], 1, 2, None);
 
         // Hand-edit the saved index's `format_version` to one this
         // build doesn't know how to read — same fallback path as a
@@ -662,7 +648,7 @@ mod tests {
     fn a_missing_index_with_surviving_buffer_files_still_recovers_them() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "only one")], 0, 1);
+        store.save_with_layout(&[pending(0, "only one")], 0, 1, None);
         fs::remove_file(dir.path().join(INDEX_FILE)).unwrap();
 
         let loaded = store.load();
@@ -675,7 +661,7 @@ mod tests {
     fn save_is_atomic_and_leaves_no_temp_files_behind() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "hello")], 0, 1);
+        store.save_with_layout(&[pending(0, "hello")], 0, 1, None);
 
         let names: Vec<String> = fs::read_dir(dir.path().join(BUFFERS_DIR))
             .unwrap()
@@ -689,8 +675,8 @@ mod tests {
     fn a_closed_tab_buffer_file_is_pruned_on_the_next_save() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "first"), pending(1, "second")], 0, 2);
-        store.save(&[pending(1, "second")], 0, 2);
+        store.save_with_layout(&[pending(0, "first"), pending(1, "second")], 0, 2, None);
+        store.save_with_layout(&[pending(1, "second")], 0, 2, None);
 
         let names: Vec<String> = fs::read_dir(dir.path().join(BUFFERS_DIR))
             .unwrap()
@@ -707,7 +693,7 @@ mod tests {
         fs::write(&file, b"on disk").unwrap();
         let mut tab = pending(0, "in buffer");
         tab.path = Some(file.clone());
-        store.save(&[tab], 0, 1);
+        store.save_with_layout(&[tab], 0, 1, None);
 
         let loaded = store.load();
         assert_eq!(loaded.tabs[0].path.as_deref(), Some(file.as_path()));
@@ -725,7 +711,7 @@ mod tests {
         fs::write(&file, b"original").unwrap();
         let mut tab = pending(0, "edited but never saved to disk");
         tab.path = Some(file.clone());
-        store.save(&[tab], 0, 1);
+        store.save_with_layout(&[tab], 0, 1, None);
 
         fs::remove_file(&file).unwrap();
 
@@ -743,7 +729,7 @@ mod tests {
         let store = Store::new(dir.path());
         let mut tab = pending(0, "unsaved edit");
         tab.modified = true;
-        store.save(&[tab], 0, 1);
+        store.save_with_layout(&[tab], 0, 1, None);
 
         let loaded = store.load();
         assert!(
@@ -757,7 +743,7 @@ mod tests {
     fn a_tab_with_no_path_round_trips_as_a_plain_scratchpad() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "no file")], 0, 1);
+        store.save_with_layout(&[pending(0, "no file")], 0, 1, None);
 
         let loaded = store.load();
         assert_eq!(loaded.tabs[0].path, None);
@@ -856,7 +842,7 @@ mod tests {
     fn save_with_no_layout_round_trips_as_no_layout() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.save(&[pending(0, "only tab")], 0, 1);
+        store.save_with_layout(&[pending(0, "only tab")], 0, 1, None);
 
         let loaded = store.load();
         assert_eq!(
