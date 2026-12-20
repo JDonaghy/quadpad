@@ -450,20 +450,26 @@ impl Tab {
     /// The active document behind this tab's single view, if the session
     /// still holds both — always `Some` in practice, since nothing in
     /// this crate ever removes a tab's own view or document.
-    fn document(&self) -> Option<&quadraui_editor::Document> {
-        let session = self.editor.session();
-        session
-            .view(self.editor.view_id())
-            .and_then(|view| session.document(view.document()))
+    fn document(&self) -> Option<std::cell::Ref<'_, quadraui_editor::Document>> {
+        let view_id = self.editor.view_id();
+        std::cell::Ref::filter_map(self.editor.session(), |session| {
+            session
+                .view(view_id)
+                .and_then(|view| session.document(view.document()))
+        })
+        .ok()
     }
 
     /// [`Self::document`], mutable — for a find/replace edit
     /// [`EditorWidget`] has no method of its own for, the same seam
     /// [`EditorWidget::session_mut`]'s own doc points a host at.
-    fn document_mut(&mut self) -> Option<&mut quadraui_editor::Document> {
+    fn document_mut(&mut self) -> Option<std::cell::RefMut<'_, quadraui_editor::Document>> {
         let view_id = self.editor.view_id();
         let doc_id = self.editor.session().view(view_id)?.document();
-        self.editor.session_mut().document_mut(doc_id)
+        std::cell::RefMut::filter_map(self.editor.session_mut(), |session| {
+            session.document_mut(doc_id)
+        })
+        .ok()
     }
 
     /// This tab's primary cursor position, for the find/replace overlay's
@@ -477,7 +483,8 @@ impl Tab {
     /// how the find/replace overlay highlights and moves to a match.
     fn select_range(&mut self, start: Pos, end: Pos) {
         let view_id = self.editor.view_id();
-        let Some(view) = self.editor.session_mut().view_mut(view_id) else {
+        let mut session = self.editor.session_mut();
+        let Some(view) = session.view_mut(view_id) else {
             return;
         };
         view.set_selections(Selections::single(Selection::new(start, end)));
@@ -496,11 +503,13 @@ impl Tab {
     /// finds nothing to edit).
     fn insert_text_at_cursor(&mut self, text: &str) {
         let pos = self.cursor_pos();
-        let Some(doc) = self.document_mut() else {
-            return;
-        };
-        if doc.apply(Edit::insert(pos, text)).is_err() {
-            return;
+        {
+            let Some(mut doc) = self.document_mut() else {
+                return;
+            };
+            if doc.apply(Edit::insert(pos, text)).is_err() {
+                return;
+            }
         }
         let chars = text.chars().count();
         let view_id = self.editor.view_id();
@@ -1566,7 +1575,7 @@ impl QuadpadApp {
             .pad
             .active_tab()
             .document()
-            .map(|doc| find::find_all(doc, &query, case_sensitive))
+            .map(|doc| find::find_all(&doc, &query, case_sensitive))
             .unwrap_or_default();
     }
 
@@ -1670,8 +1679,8 @@ impl QuadpadApp {
         };
         let replacement = self.find.panel.replacement.clone();
         let tab = self.pad.active_tab_mut();
-        if let Some(doc) = tab.document_mut() {
-            find::replace_one(doc, m, &replacement);
+        if let Some(mut doc) = tab.document_mut() {
+            find::replace_one(&mut doc, m, &replacement);
         }
         tab.resync_line_endings();
         let after = Pos::new(m.start.line, m.start.col + replacement.chars().count());
@@ -1691,8 +1700,8 @@ impl QuadpadApp {
         let replacement = self.find.panel.replacement.clone();
         let matches = self.find.matches.clone();
         let tab = self.pad.active_tab_mut();
-        if let Some(doc) = tab.document_mut() {
-            find::replace_all(doc, &matches, &replacement);
+        if let Some(mut doc) = tab.document_mut() {
+            find::replace_all(&mut doc, &matches, &replacement);
         }
         tab.resync_line_endings();
         self.find.current = None;
