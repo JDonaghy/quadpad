@@ -117,11 +117,8 @@ fn alt_z_wraps_a_long_line_onto_several_rows_on_tui_and_gtk() {
 }
 
 /// The toggle is written to `settings.json` and comes back on the next
-/// launch, wrapping the restored text. The relaunched app gets one key
-/// (End) before the assertion: `EditorWidget` wraps at the viewport
-/// width the host last told it, and quadpad only learns the painted
-/// editor size from a frame it has rendered, so the very first frame
-/// after launch still wraps at the editor's default width.
+/// launch, wrapping the restored text on the very first rendered frame
+/// — no key needed first to make the editor catch up to its real size.
 fn wrap_persists<D: ConformanceDriver + DriverInput>(make: impl Fn(QuadpadApp) -> D, label: &str) {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -139,11 +136,10 @@ fn wrap_persists<D: ConformanceDriver + DriverInput>(make: impl Fn(QuadpadApp) -
         "{label}: settings.json should record word wrap on, got {settings}"
     );
 
-    let mut d = make(QuadpadApp::with_persistence(dir.path()));
-    ConformanceDriver::press_named(&mut d, NamedKey::End);
+    let d = make(QuadpadApp::with_persistence(dir.path()));
     assert!(
         d.inventory().above("w01", "w40"),
-        "{label}: the relaunched app should wrap the restored line"
+        "{label}: the relaunched app's first frame should wrap the restored line"
     );
 }
 
@@ -151,4 +147,67 @@ fn wrap_persists<D: ConformanceDriver + DriverInput>(make: impl Fn(QuadpadApp) -
 fn word_wrap_persists_across_relaunch_on_tui_and_gtk() {
     wrap_persists(|app| TuiDriver::new(app, COLS, ROWS), "TUI");
     wrap_persists(|app| GtkDriver::new(app, GTK_WIDTH, GTK_HEIGHT), "GTK");
+}
+
+const NARROW_COLS: u16 = 50;
+const NARROW_ROWS: u16 = 10;
+const WIDE_COLS: u16 = 90;
+
+/// `n01 n02 … n18`: 71 characters — wider than [`NARROW_COLS`] but
+/// narrower than `quadraui::app::EditorWidget`'s own 80-column default,
+/// so wrapping it at [`NARROW_COLS`] proves the real window width was
+/// used rather than that default or a stale, previously-reported one.
+fn narrow_line() -> String {
+    (1..=18)
+        .map(|n| format!("n{n:02}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The very first frame a [`TuiDriver`] paints, and the frame right
+/// after a resize, both wrap at the window's own width rather than
+/// `EditorWidget`'s 80-column default or whatever size the editor last
+/// reported back through `set_viewport_size`.
+///
+/// TUI-only: `GtkDriver` has no `resize` — nothing in
+/// `quadraui::testing` exposes one for it yet.
+#[test]
+fn word_wrap_uses_the_real_window_width_on_first_frame_and_after_resize_on_tui() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut d = TuiDriver::new(QuadpadApp::with_persistence(dir.path()), COLS, ROWS);
+        d.type_text(&narrow_line());
+        alt_z(&mut d);
+    }
+
+    // First frame: `TuiDriver::new` renders once during setup, before
+    // this test sends it any event, with wrap already on and the line
+    // already restored from the relaunch above.
+    let mut d = TuiDriver::new(
+        QuadpadApp::with_persistence(dir.path()),
+        NARROW_COLS,
+        NARROW_ROWS,
+    );
+    assert!(
+        d.inventory().above("n01", "n18"),
+        "the first frame at {NARROW_COLS} columns should wrap the line, not fit it on one row \
+         the way the editor's 80-column default would"
+    );
+
+    // Frame right after a resize: widen past the line's length first —
+    // back on one row — then narrow back below it and render with no
+    // other event in between.
+    d.resize(WIDE_COLS, NARROW_ROWS);
+    d.render();
+    assert!(
+        !d.inventory().above("n01", "n18"),
+        "widening past the line's length should put it back on one row"
+    );
+    d.resize(NARROW_COLS, NARROW_ROWS);
+    d.render();
+    assert!(
+        d.inventory().above("n01", "n18"),
+        "the frame right after narrowing back to {NARROW_COLS} columns should already wrap at \
+         the new width"
+    );
 }
