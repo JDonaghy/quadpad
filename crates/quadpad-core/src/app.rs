@@ -560,6 +560,17 @@ impl Tab {
             .unwrap_or((0, 0))
     }
 
+    /// Whether the primary selection spans any text — the Edit menu's
+    /// Cut/Copy items (see [`menu::edit_menu`]) disable themselves
+    /// without one, the same `Selection::is_cursor` check either keymap's
+    /// own rendering already uses to tell a bare cursor from a real
+    /// selection.
+    fn has_selection(&self) -> bool {
+        self.editor
+            .selections()
+            .is_some_and(|s| !s.primary().is_cursor())
+    }
+
     /// Turns soft wrap on or off for this tab's editor. Turning it on
     /// also resets the horizontal scroll, since a wrapped view never
     /// scrolls sideways.
@@ -1658,7 +1669,7 @@ impl QuadpadApp {
         let settings = Settings::default();
         Self {
             pad: Scratchpad::new(settings.keymap),
-            menu: menu::app_menu(),
+            menu: menu::app_menu(menu::EditMenuState::default()),
             menu_state: AppMenuState::default(),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -1711,7 +1722,7 @@ impl QuadpadApp {
         scratchpad.set_word_wrap(settings.word_wrap);
         Self {
             pad: scratchpad,
-            menu: menu::app_menu(),
+            menu: menu::app_menu(menu::EditMenuState::default()),
             menu_state: AppMenuState::default(),
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -1750,6 +1761,90 @@ impl QuadpadApp {
         {
             self.pad.settings_notice = None;
         }
+    }
+
+    /// Ctrl+Z/Ctrl+Y's own action, run here for the Edit menu's Undo/Redo
+    /// items (see [`menu::edit_menu`]): [`quadraui_editor::Document::undo`]/
+    /// [`redo`][quadraui_editor::Document::redo] already behave
+    /// identically under either keymap (`u`/`Ctrl-R` for vim, `Ctrl-Z`/
+    /// `Ctrl-Y` for VS Code both bottom out there — see
+    /// [`quadraui::app::EditorWidget::new_with_undo_kind`]'s own doc), so
+    /// a menu click calls the document straight through [`Tab::document_mut`]
+    /// rather than going through either keymap's own key grammar. Neither
+    /// call touches the view's selection, so [`Tab::clamp_pos`] puts the
+    /// cursor back in bounds afterward (it can land past the end of a
+    /// line, or past the last line, once the buffer the undo/redo just
+    /// restored is shorter than the one the cursor was last on) and
+    /// [`Tab::select_range`] both collapses it there and scrolls it back
+    /// into view, the same as typing Ctrl+Z/Ctrl+Y already does. A no-op
+    /// when there's nothing to undo/redo.
+    fn step_undo_history(&mut self, undo: bool) {
+        let tab = self.pad.active_tab_mut();
+        let changed = match tab.document_mut() {
+            Some(mut doc) => {
+                if undo {
+                    doc.undo()
+                } else {
+                    doc.redo()
+                }
+            }
+            None => return,
+        };
+        if !changed {
+            return;
+        }
+        let pos = tab.clamp_pos(tab.cursor());
+        let pos = Pos::new(pos.0, pos.1);
+        tab.select_range(pos, pos);
+        tab.resync_line_endings();
+    }
+
+    /// Ctrl+A's own action, run here for the Edit menu's Select All item
+    /// (see [`menu::edit_menu`]): selects the whole buffer through
+    /// [`Tab::select_range`], the same position-based path a mouse drag
+    /// already places a selection through
+    /// ([`quadraui::app::EditorInput::place`]), rather than either
+    /// keymap's own grammar.
+    fn select_all(&mut self) {
+        let tab = self.pad.active_tab_mut();
+        let end = {
+            let Some(doc) = tab.document() else {
+                return;
+            };
+            let last_line = doc.line_count().saturating_sub(1);
+            let last_col = doc.line(last_line).map(|l| l.chars().count()).unwrap_or(0);
+            Pos::new(last_line, last_col)
+        };
+        tab.select_range(Pos::new(0, 0), end);
+    }
+
+    /// Rebuilds [`Self::menu`]'s own menus from the active tab's current
+    /// undo/redo/selection state — called after every event
+    /// [`Self::handle`] processes (and once more from [`Self::setup`],
+    /// the earliest point a real active tab exists), so the Edit menu's
+    /// Undo/Redo/Cut/Copy items are never more than one event stale by
+    /// the time a user opens the dropdown or a backend paints it. Only
+    /// [`quadraui::AppMenu::menus`] is replaced, never the whole
+    /// [`AppMenu`]: it also carries which menu is open and where its
+    /// highlight sits, which an event just before this call
+    /// ([`Self::handle`]'s own `self.menu.handle_ui_event`) may have
+    /// changed — rebuilding the whole value here would silently close
+    /// the dropdown a click just opened.
+    fn refresh_menu(&mut self) {
+        let tab = self.pad.active_tab();
+        let (can_undo, can_redo) = tab
+            .document()
+            .map_or((false, false), |doc| (doc.can_undo(), doc.can_redo()));
+        let edit = menu::EditMenuState {
+            can_undo,
+            can_redo,
+            has_selection: tab.has_selection(),
+        };
+        self.menu.menus = vec![
+            menu::file_menu(),
+            menu::edit_menu(edit),
+            menu::search_menu(),
+        ];
     }
 
     /// Re-reads the settings file on `WindowFocused(true)`, so an edit
@@ -2013,12 +2108,18 @@ impl QuadpadApp {
     /// markdown-preview accelerator, a status bar click or a menu item
     /// asked for it.
     ///
-    /// Undo, redo, cut, copy, paste and select-all reach the focused
-    /// editor through its own keymap when typed, and here return
-    /// [`Reaction::Continue`] without doing anything:
-    /// [`quadraui::app::EditorWidget`] has no keymap-neutral entry point
-    /// for them yet, and a chord synthesized on their behalf would mean
-    /// something else in Vim mode.
+    /// Cut, copy and paste reach the focused editor through its own
+    /// keymap when typed, and here return [`Reaction::Continue`] without
+    /// doing anything: [`quadraui::app::EditorWidget`] has no
+    /// keymap-neutral entry point for them yet, and a chord synthesized
+    /// on their behalf would mean something else in Vim mode. Undo, redo
+    /// and select-all need no such chord —
+    /// [`quadraui_editor::Document::undo`]/[`redo`][quadraui_editor::Document::redo]
+    /// and [`Tab::select_range`] are already keymap-neutral, so
+    /// [`Self::step_undo_history`]/[`Self::select_all`] call them
+    /// directly for both a menu click and (once one exists) a status bar
+    /// click, the same way [`Command::InsertDateTime`] already bypasses
+    /// the keymap for its own edit.
     pub fn run(&mut self, command: Command, backend: &mut dyn Backend) -> Reaction {
         match command {
             Command::New => self.pad.open_tab(),
@@ -2032,12 +2133,10 @@ impl QuadpadApp {
             Command::CloseTab => {
                 return self.request_close_tab(self.pad.active_tab_id(), backend);
             }
-            Command::Undo
-            | Command::Redo
-            | Command::Cut
-            | Command::Copy
-            | Command::Paste
-            | Command::SelectAll => return Reaction::Continue,
+            Command::Undo => self.step_undo_history(true),
+            Command::Redo => self.step_undo_history(false),
+            Command::SelectAll => self.select_all(),
+            Command::Cut | Command::Copy | Command::Paste => return Reaction::Continue,
             Command::Find => return self.open_find(false, backend),
             Command::Replace => return self.open_find(true, backend),
             Command::FindNext => return self.find_next(true, backend),
@@ -2732,6 +2831,11 @@ impl AppLogic for QuadpadApp {
         for path in std::mem::take(&mut self.cli_open) {
             self.open_path(path, backend);
         }
+        // `Self::new`/`Self::with_persistence` build the Edit menu
+        // before there's a real active tab to read, so both construct it
+        // all-disabled; this is the earliest point a real one exists to
+        // refresh it from.
+        self.refresh_menu();
     }
 
     /// Paints, top to bottom: the File menu bar (above everything else,
@@ -3099,6 +3203,11 @@ impl AppLogic for QuadpadApp {
         if is_window_close || reaction == Reaction::Exit {
             self.flush();
         }
+        // After, not before: a command this event just ran (Undo
+        // clearing the last entry, a pointer click dropping the
+        // selection) is what the Edit menu's next open should reflect,
+        // not what it looked like walking in.
+        self.refresh_menu();
         reaction
     }
 
