@@ -67,6 +67,9 @@ pub enum Command {
     CycleLineEnding,
     /// Switch between the VS Code and Vim keymaps.
     ToggleKeymap,
+    /// Step the editor font family to the next entry in a small curated
+    /// list (the backend's own default first).
+    CycleFont,
     /// Exit the application. Menu-only: Notepad itself has no default
     /// chord for it, and per CLAUDE.md's "close versus quit" rule this
     /// never asks and never discards — [`crate::app::QuadpadApp::run`]
@@ -104,6 +107,7 @@ impl Command {
         Command::PrevTab,
         Command::CycleLineEnding,
         Command::ToggleKeymap,
+        Command::CycleFont,
         Command::Quit,
     ];
 
@@ -132,11 +136,12 @@ impl Command {
             Command::ZoomOut => "Zoom Out",
             Command::ZoomReset => "Restore Default Zoom",
             Command::ToggleMarkdownPreview => "Markdown Preview",
-            Command::SplitRight => "Split Right",
+            Command::SplitRight => "Split Editor Right",
             Command::NextTab => "Next Tab",
             Command::PrevTab => "Previous Tab",
             Command::CycleLineEnding => "Change Line Ending",
-            Command::ToggleKeymap => "Toggle Vim Mode",
+            Command::ToggleKeymap => "Vim Mode",
+            Command::CycleFont => "Font",
             Command::Quit => "Exit",
         }
     }
@@ -178,7 +183,10 @@ impl Command {
             // not the platform's primary modifier.
             Command::NextTab => "Ctrl+Tab",
             Command::PrevTab => "Ctrl+Shift+Tab",
-            Command::CycleLineEnding | Command::ToggleKeymap | Command::Quit => return None,
+            Command::CycleLineEnding
+            | Command::ToggleKeymap
+            | Command::CycleFont
+            | Command::Quit => return None,
         })
     }
 
@@ -206,7 +214,7 @@ impl Command {
     pub fn is_menu_only(self) -> bool {
         matches!(
             self,
-            Command::CycleLineEnding | Command::ToggleKeymap | Command::Quit
+            Command::CycleLineEnding | Command::ToggleKeymap | Command::CycleFont | Command::Quit
         )
     }
 
