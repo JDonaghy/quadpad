@@ -18,7 +18,7 @@ use quadraui::{
     TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
-use quadraui_text::{Edit, Pos, Range, Selection, Selections};
+use quadraui_text::{Edit, Pos, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
@@ -301,27 +301,6 @@ fn keymap_of(editor: &EditorWidget) -> KeymapSetting {
 /// having to clear undo history to fake a clean state.
 fn new_editor(text: &str, keymap: KeymapSetting) -> EditorWidget {
     EditorWidget::new_with_undo_kind(EDITOR_ID, text, make_keymap(keymap), UndoKind::Tree)
-}
-
-/// Replaces `doc`'s entire content with `text`, as one undo step — used
-/// in place of rebuilding a fresh [`EditorWidget`] wherever the document
-/// might be [`Tab::shares_document_with`] another tab's own: swapping the
-/// widget would own a brand new session, severing that aliasing, where
-/// editing the shared [`quadraui_editor::Document`] in place keeps every
-/// view that aliases it — [`Tab::check_external_change`]'s own reload is
-/// the one caller today.
-fn replace_all_text(doc: &mut quadraui_editor::Document, text: &str) {
-    doc.begin_undo_group();
-    let last_line = doc.line_count().saturating_sub(1);
-    let last_col = doc.line(last_line).map(|l| l.chars().count()).unwrap_or(0);
-    let end = Pos::new(last_line, last_col);
-    if end != Pos::new(0, 0) {
-        let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
-    }
-    if !text.is_empty() {
-        let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
-    }
-    doc.end_undo_group();
 }
 
 impl Tab {
@@ -744,8 +723,8 @@ impl Tab {
     /// unchanged clears [`Self::conflict`] too (a reverted external edit
     /// is unchanged again, by this same comparison, so the warning banner
     /// should not outlive it); changed while this tab has no unsaved
-    /// edits reloads it in place via [`replace_all_text`] — edited inside
-    /// this tab's own shared document rather than built as a fresh
+    /// edits reloads it in place via [`EditorWidget::set_text`] — edited
+    /// inside this tab's own shared document rather than built as a fresh
     /// [`EditorWidget`], so a [`Self::shares_document_with`] sibling's
     /// view reloads right along with it instead of being left on a
     /// session this tab no longer shares — with the new text becoming
@@ -784,9 +763,7 @@ impl Tab {
         }
         let cursor = self.cursor();
         let scroll = self.scroll();
-        if let Some(mut doc) = self.document_mut() {
-            replace_all_text(&mut doc, &decoded.text);
-        }
+        self.editor.set_text(&decoded.text);
         self.encoding = decoded.encoding;
         self.line_endings = decoded.endings;
         self.missing = false;
