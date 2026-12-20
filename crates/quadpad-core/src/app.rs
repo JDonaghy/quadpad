@@ -2149,10 +2149,23 @@ impl QuadpadApp {
     /// (see [`absolute_path`]) before anything else happens, so a
     /// relative command-line argument or `UiEvent::OpenRequested` entry
     /// is never the one that ends up stored on the resulting [`Tab`].
+    /// A directory is refused with its own message dialog: quadpad is
+    /// not folder-aware.
     fn open_path(&mut self, path: PathBuf, backend: &mut dyn Backend) {
         let path = absolute_path(path);
         if let Some(tab_id) = self.pad.tab_id_for_path(&path) {
             self.pad.focus_tab(tab_id);
+            return;
+        }
+        if path.is_dir() {
+            show_error_dialog(
+                backend,
+                "Can't open folder",
+                format!(
+                    "{} is a folder. quadpad opens files, not folders.",
+                    path.display()
+                ),
+            );
             return;
         }
         let bytes = match persistence::read_file(&path) {
@@ -3037,6 +3050,16 @@ impl AppLogic for QuadpadApp {
                     // already-open path just activates its existing tab via
                     // `open_path`.
                     for path in files {
+                        self.open_path(path, backend);
+                    }
+                    Reaction::Redraw
+                }
+                UiEvent::FilesDropped { paths, .. } => {
+                    // Files dropped on the window open exactly like Ctrl+O,
+                    // in the order given, so the last one ends up active.
+                    // Where it was dropped (tab strip, pane body, preview)
+                    // makes no difference, so `position` is ignored.
+                    for path in paths {
                         self.open_path(path, backend);
                     }
                     Reaction::Redraw
