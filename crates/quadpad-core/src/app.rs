@@ -398,6 +398,28 @@ impl Tab {
             .unwrap_or((0, 0))
     }
 
+    /// Whether this tab's editor soft-wraps long lines.
+    fn wrap(&self) -> bool {
+        self.editor
+            .session()
+            .view(self.editor.view_id())
+            .is_some_and(|v| v.wrap())
+    }
+
+    /// Turns soft wrap on or off for this tab's editor. Turning it on
+    /// also resets the horizontal scroll, since a wrapped view never
+    /// scrolls sideways.
+    fn set_wrap(&mut self, wrap: bool) {
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            view.set_wrap(wrap);
+            if wrap {
+                let top = view.scroll_top();
+                view.set_scroll(top, 0);
+            }
+        }
+    }
+
     /// This tab's scroll position, for [`Scratchpad::snapshot`].
     fn scroll(&self) -> (usize, usize) {
         self.editor
@@ -589,7 +611,9 @@ impl Tab {
         }
         let cursor = self.cursor();
         let scroll = self.scroll();
+        let wrap = self.wrap();
         self.editor = new_editor(&decoded.text, keymap_of(&self.editor));
+        self.set_wrap(wrap);
         self.encoding = decoded.encoding;
         self.line_endings = decoded.endings;
         self.missing = false;
@@ -644,6 +668,10 @@ struct Scratchpad {
     /// Set while the settings file can't be read — see
     /// [`settings_notice`].
     settings_notice: Option<String>,
+    /// Whether every tab's editor soft-wraps long lines at the viewport
+    /// edge — new tabs start with it, and [`Self::set_word_wrap`]
+    /// switches every open tab.
+    word_wrap: bool,
 }
 
 impl Scratchpad {
@@ -658,6 +686,7 @@ impl Scratchpad {
             recovery_notice: None,
             keymap,
             settings_notice: None,
+            word_wrap: false,
         }
     }
 
@@ -700,6 +729,7 @@ impl Scratchpad {
             recovery_notice: loaded.index_recovered.then_some(RECOVERY_NOTICE),
             keymap,
             settings_notice: None,
+            word_wrap: false,
         }
     }
 
@@ -714,6 +744,22 @@ impl Scratchpad {
                 tab.editor.set_keymap(make_keymap(keymap));
             }
         }
+    }
+
+    /// Turns soft word wrap on or off for every open tab and every tab
+    /// opened from now on.
+    fn set_word_wrap(&mut self, wrap: bool) {
+        self.word_wrap = wrap;
+        for tab in &mut self.tabs {
+            tab.set_wrap(wrap);
+        }
+    }
+
+    /// Adds `tab` to [`Self::tabs`] with the current word-wrap setting
+    /// applied; placing it in [`Self::layout`] is the caller's job.
+    fn push_tab(&mut self, mut tab: Tab) {
+        tab.set_wrap(self.word_wrap);
+        self.tabs.push(tab);
     }
 
     /// A snapshot of every tab's persisted state, in tab order, for
@@ -792,7 +838,7 @@ impl Scratchpad {
     fn open_tab(&mut self) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab::new(id, self.keymap));
+        self.push_tab(Tab::new(id, self.keymap));
         let pane = self.focused_pane;
         let position = self.focused_pane().active + 1;
         self.layout.insert_tab(pane, position, id);
@@ -805,8 +851,7 @@ impl Scratchpad {
     fn open_file_tab(&mut self, path: PathBuf, decoded: DecodedText) {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs
-            .push(Tab::from_opened(id, path, decoded, self.keymap));
+        self.push_tab(Tab::from_opened(id, path, decoded, self.keymap));
         let pane = self.focused_pane;
         let position = self.focused_pane().active + 1;
         self.layout.insert_tab(pane, position, id);
@@ -921,7 +966,7 @@ impl Scratchpad {
             // requires at least two tabs to split a pane's own tabs
             // across (see `PaneLayout::split_pane`'s doc).
             let pane = self.layout.panes()[0].id;
-            self.tabs.push(Tab::new(id, self.keymap));
+            self.push_tab(Tab::new(id, self.keymap));
             self.layout.insert_tab(pane, 0, id);
             self.layout.close_tab(tab_id);
             self.tabs.retain(|t| t.id != tab_id);
@@ -1382,6 +1427,7 @@ impl QuadpadApp {
         let store = Store::new(data_dir.clone());
         let mut scratchpad = Scratchpad::from_restored(store.load(), settings.keymap);
         scratchpad.settings_notice = notice;
+        scratchpad.set_word_wrap(settings.word_wrap);
         Self {
             pad: scratchpad,
             store: Some(store),
@@ -1410,6 +1456,19 @@ impl QuadpadApp {
         }
     }
 
+    /// Alt+Z (VS Code's "Toggle Word Wrap"): flips soft word wrap for
+    /// every tab and writes it to the settings file (when there is one),
+    /// like [`Self::toggle_keymap`].
+    fn toggle_word_wrap(&mut self) {
+        self.settings.word_wrap = !self.settings.word_wrap;
+        self.pad.set_word_wrap(self.settings.word_wrap);
+        if let Some(dir) = &self.data_dir
+            && settings::save(dir, &self.settings).is_ok()
+        {
+            self.pad.settings_notice = None;
+        }
+    }
+
     /// Re-reads the settings file on `WindowFocused(true)`, so an edit
     /// made to it in another program applies on return — switching the
     /// keymap in place if it changed. A file that has gone missing
@@ -1420,6 +1479,9 @@ impl QuadpadApp {
         match settings::load(dir) {
             LoadOutcome::Loaded(settings) => {
                 self.pad.set_keymap(settings.keymap);
+                if settings.word_wrap != self.pad.word_wrap {
+                    self.pad.set_word_wrap(settings.word_wrap);
+                }
                 self.pad.settings_notice = None;
                 self.settings = settings;
             }
@@ -1813,6 +1875,17 @@ impl QuadpadApp {
             .strftime("%I:%M %p %m/%d/%Y")
             .to_string();
         self.pad.active_tab_mut().insert_text_at_cursor(&text);
+        Some(Reaction::Redraw)
+    }
+
+    /// Alt+Z toggles word wrap — see [`Self::toggle_word_wrap`]. `None`
+    /// for every other key.
+    fn wrap_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
+        let alt_only = modifiers.alt && !modifiers.ctrl && !modifiers.cmd;
+        if !alt_only || !matches!(key, Key::Char('z') | Key::Char('Z')) {
+            return None;
+        }
+        self.toggle_word_wrap();
         Some(Reaction::Redraw)
     }
 
@@ -2258,31 +2331,37 @@ impl QuadpadApp {
         Reaction::Redraw
     }
 
+    /// Tells every pane's active editor the size, in cells, of the body
+    /// rect [`Self::render`] last painted it into (see
+    /// [`Self::pane_frame`]) — [`quadraui::app::EditorWidget::set_viewport_size`]'s
+    /// own doc names exactly this case ("a host that drives
+    /// `EditorInput`s with no viewport of their own"). That size is what
+    /// [`quadraui::app::EditorWidget::update`]'s scroll-to-cursor tracks
+    /// and what a word-wrapped view wraps at, so this runs ahead of every
+    /// event, not just keys bound for the editor.
+    fn sync_editor_viewports(&mut self, backend: &dyn Backend) {
+        let line_height = backend.line_height().max(1.0);
+        let char_width = backend.char_width().max(1.0);
+        let frame = self.pane_frame.borrow();
+        for cached in &frame.panes {
+            let Some(tab_id) = self.pad.layout.pane(cached.id).map(|p| p.tabs[p.active]) else {
+                continue;
+            };
+            let rect = cached.editor_bounds;
+            let rows = (rect.height / line_height).floor().max(0.0) as usize;
+            let cols = (rect.width / char_width).floor().max(0.0) as usize;
+            if let Some(tab) = self.pad.tab_by_id_mut(tab_id) {
+                tab.editor.set_viewport_size(rows, cols);
+            }
+        }
+    }
+
     /// Every key the shortcut chain and every other registered widget
     /// left unclaimed: the same translation
     /// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
     /// applies for a `View`-hosted editor, done by hand here since
-    /// nothing in this app is `View`-hosted. Sets the editor's own
-    /// viewport size first, from the focused pane's own body rect
-    /// [`Self::render`] last painted it into (see [`Self::pane_frame`]),
-    /// so [`quadraui::app::EditorWidget::update`]'s own scroll-to-cursor
-    /// logic tracks the real rendered size — [`quadraui::app::EditorWidget::set_viewport_size`]'s
-    /// own doc names exactly this case ("a host that drives
-    /// `EditorInput`s with no viewport of their own").
-    fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers, backend: &dyn Backend) {
-        let pane = self.pad.focused_pane;
-        if let Some(rect) = self.pane_frame.borrow().pane(pane).map(|p| p.editor_bounds) {
-            let rows = (rect.height / backend.line_height().max(1.0))
-                .floor()
-                .max(0.0) as usize;
-            let cols = (rect.width / backend.char_width().max(1.0))
-                .floor()
-                .max(0.0) as usize;
-            self.pad
-                .active_tab_mut()
-                .editor
-                .set_viewport_size(rows, cols);
-        }
+    /// nothing in this app is `View`-hosted.
+    fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers) {
         let tab = self.pad.active_tab_mut();
         tab.editor.update(EditorInput::key(key, modifiers));
         tab.resync_line_endings();
@@ -2571,6 +2650,7 @@ impl AppLogic for QuadpadApp {
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        self.sync_editor_viewports(backend);
         // `WindowClose` dispatch must flush before anything below even
         // runs — see the comment on the `flush` call below for why the
         // real runners never run `Drop`, which makes this the only
@@ -2619,6 +2699,7 @@ impl AppLogic for QuadpadApp {
                 .or_else(|| self.file_shortcut(&key, modifiers, backend))
                 .or_else(|| self.find_shortcut(&key, modifiers, backend))
                 .or_else(|| self.zoom_shortcut(&key, modifiers, backend))
+                .or_else(|| self.wrap_shortcut(&key, modifiers))
                 .or_else(|| self.goto_line_shortcut(&key, modifiers))
                 .or_else(|| self.datetime_shortcut(&key, modifiers))
                 .or_else(|| self.tab_shortcut(&key, modifiers))
@@ -2632,12 +2713,12 @@ impl AppLogic for QuadpadApp {
                 // reaching here, while it's focused): the focused pane's
                 // own editor gets it.
                 None => {
-                    self.forward_key_to_editor(key, modifiers, backend);
+                    self.forward_key_to_editor(key, modifiers);
                     Reaction::Redraw
                 }
             },
             UiEvent::CharTyped(c) => {
-                self.forward_key_to_editor(Key::Char(c), Modifiers::default(), backend);
+                self.forward_key_to_editor(Key::Char(c), Modifiers::default());
                 Reaction::Redraw
             }
             UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
