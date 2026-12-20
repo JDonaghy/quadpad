@@ -190,6 +190,19 @@ const ZOOM_MIN_PT: f32 = 6.0;
 /// could usefully show a line of.
 const ZOOM_MAX_PT: f32 = 96.0;
 
+/// The Settings menu's "Font" item steps through this list on every
+/// click — `None` is the backend's own default family, matching
+/// [`Settings::font`]'s own `None`. A short, common, monospace set
+/// until quadpad has a real font-choice dialog to pick from every
+/// family the platform has installed.
+const FONT_CHOICES: &[Option<&str>] = &[
+    None,
+    Some("Cascadia Code"),
+    Some("Fira Code"),
+    Some("JetBrains Mono"),
+    Some("Consolas"),
+];
+
 /// One scratchpad tab's own editing session — independent of every
 /// other tab's, except a [`Self::duplicate_view`] sibling, which aliases
 /// the same `quadraui_editor::Editor` session and document (see that
@@ -1669,7 +1682,7 @@ impl QuadpadApp {
         let settings = Settings::default();
         Self {
             pad: Scratchpad::new(settings.keymap),
-            menu: menu::app_menu(menu::EditMenuState::default()),
+            menu: menu::app_menu(menu::MenuState::default()),
             menu_state: AppMenuState::default(),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -1722,7 +1735,7 @@ impl QuadpadApp {
         scratchpad.set_word_wrap(settings.word_wrap);
         Self {
             pad: scratchpad,
-            menu: menu::app_menu(menu::EditMenuState::default()),
+            menu: menu::app_menu(menu::MenuState::default()),
             menu_state: AppMenuState::default(),
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -1819,11 +1832,13 @@ impl QuadpadApp {
     }
 
     /// Rebuilds [`Self::menu`]'s own menus from the active tab's current
-    /// undo/redo/selection state — called after every event
-    /// [`Self::handle`] processes (and once more from [`Self::setup`],
-    /// the earliest point a real active tab exists), so the Edit menu's
-    /// Undo/Redo/Cut/Copy items are never more than one event stale by
-    /// the time a user opens the dropdown or a backend paints it. Only
+    /// undo/redo/selection state and the app's own word-wrap/preview/
+    /// keymap settings — called after every event [`Self::handle`]
+    /// processes (and once more from [`Self::setup`], the earliest point
+    /// a real active tab exists), so the Edit menu's Undo/Redo/Cut/Copy
+    /// items and the View/Settings menus' checkmarks are never more than
+    /// one event stale by the time a user opens the dropdown or a
+    /// backend paints it. Only
     /// [`quadraui::AppMenu::menus`] is replaced, never the whole
     /// [`AppMenu`]: it also carries which menu is open and where its
     /// highlight sits, which an event just before this call
@@ -1835,15 +1850,20 @@ impl QuadpadApp {
         let (can_undo, can_redo) = tab
             .document()
             .map_or((false, false), |doc| (doc.can_undo(), doc.can_redo()));
-        let edit = menu::EditMenuState {
+        let state = menu::MenuState {
             can_undo,
             can_redo,
             has_selection: tab.has_selection(),
+            word_wrap: self.pad.word_wrap,
+            markdown_preview: tab.preview_visible,
+            vim_mode: self.settings.keymap == KeymapSetting::Vim,
         };
         self.menu.menus = vec![
             menu::file_menu(),
-            menu::edit_menu(edit),
+            menu::edit_menu(state),
             menu::search_menu(),
+            menu::view_menu(state),
+            menu::settings_menu(state),
         ];
     }
 
@@ -2177,6 +2197,7 @@ impl QuadpadApp {
                 tab.line_endings.convert_to(next);
             }
             Command::ToggleKeymap => self.toggle_keymap(),
+            Command::CycleFont => self.cycle_font(backend),
             // Never asks, never discards (CLAUDE.md's "close versus
             // quit"): `Self::handle`'s own flush-before-exit step below
             // covers the save, same as a real window close does.
@@ -2197,25 +2218,53 @@ impl QuadpadApp {
         Command::from_key(key, modifiers).map(|command| self.run(command, backend))
     }
 
-    /// Applies [`Self::zoom_steps`] on top of `backend`'s own default
-    /// editor font size, through
+    /// Applies [`Self::zoom_steps`] and [`Settings::font`] on top of
+    /// `backend`'s own default editor font, through
     /// [`quadraui::Backend::set_editor_font`] — the seam that trait's own
-    /// doc names for exactly this ("a zoom-in keybinding"). Re-reads
+    /// doc names for exactly this ("a zoom-in keybinding"), and the same
+    /// one call it names for a runtime font-preference change, which
+    /// covers [`Self::cycle_font`] too. Re-reads
     /// [`quadraui::Backend::default_fonts`] fresh each call rather than
     /// caching it: that doc promises a static per-backend answer, so
     /// re-reading costs nothing and needs no field of its own to go
     /// stale. A no-op on a backend with no font concept at all (TUI's
     /// `editor_family` comes back empty) — `set_editor_font`'s own
     /// default body is already a no-op there, but skipping the call
-    /// avoids handing it a meaningless empty family name.
+    /// avoids handing it a meaningless empty family name. Since
+    /// `set_editor_font` sets the one family/size every open tab paints
+    /// through, every tab picks up the change on the next repaint with
+    /// no per-tab loop of its own.
     fn apply_zoom(&mut self, backend: &mut dyn Backend) {
         let defaults = backend.default_fonts();
         if defaults.editor_family.is_empty() {
             return;
         }
+        let family = self
+            .settings
+            .font
+            .as_deref()
+            .unwrap_or(&defaults.editor_family);
         let size = (defaults.editor_size_pt + self.zoom_steps as f32 * ZOOM_STEP_PT)
             .clamp(ZOOM_MIN_PT, ZOOM_MAX_PT);
-        backend.set_editor_font(&defaults.editor_family, size);
+        backend.set_editor_font(family, size);
+    }
+
+    /// The Settings menu's "Font" item: steps [`Settings::font`] to the
+    /// next entry in [`FONT_CHOICES`] (wrapping back to the backend's own
+    /// default), applies it immediately through [`Self::apply_zoom`] and
+    /// writes it to the settings file, like [`Self::toggle_keymap`].
+    fn cycle_font(&mut self, backend: &mut dyn Backend) {
+        let idx = FONT_CHOICES
+            .iter()
+            .position(|choice| *choice == self.settings.font.as_deref())
+            .unwrap_or(0);
+        self.settings.font = FONT_CHOICES[(idx + 1) % FONT_CHOICES.len()].map(str::to_owned);
+        self.apply_zoom(backend);
+        if let Some(dir) = &self.data_dir
+            && settings::save(dir, &self.settings).is_ok()
+        {
+            self.pad.settings_notice = None;
+        }
     }
 
     /// Ctrl+O: shows a file-open dialog and, if a path was chosen, hands
