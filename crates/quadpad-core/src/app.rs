@@ -1302,6 +1302,15 @@ struct PaneFrame {
     /// The rect the status bar was painted into.
     status_rect: Rect,
     panes: Vec<CachedPane>,
+    /// `Backend::char_width`/`Backend::line_height` at the last render,
+    /// so [`QuadpadApp::frame_tree`] can convert `CachedPane::editor_bounds`
+    /// back to rows/columns through
+    /// [`quadraui::app::EditorWidget::descriptor_at`] the same way
+    /// [`QuadpadApp::render`] just did, without a `Backend` of its own.
+    /// Both default to `0.0`, which `descriptor_at` itself clamps to
+    /// `1.0`.
+    char_width: f32,
+    line_height: f32,
 }
 
 impl PaneFrame {
@@ -2591,10 +2600,13 @@ impl AppLogic for QuadpadApp {
             .downcast_ref::<TabGroupPrimitiveLayout>()
             .cloned();
 
+        let char_width = backend.char_width();
         let mut frame = PaneFrame {
             group_rect,
             status_rect,
             panes: Vec::new(),
+            char_width,
+            line_height: lh,
         };
         if let Some(layout) = &painted {
             // Each pane's own active tab paints its own body, at the rect
@@ -2623,7 +2635,7 @@ impl AppLogic for QuadpadApp {
                     (content, None)
                 };
                 if editor_bounds.width > 0.0 && editor_bounds.height > 0.0 {
-                    let mut descriptor = tab.editor.descriptor(editor_bounds);
+                    let mut descriptor = tab.editor.descriptor_at(editor_bounds, char_width, lh);
                     descriptor.id = pane_editor_id(pane.id);
                     backend.draw_dyn(editor_bounds, &descriptor, &());
                 }
@@ -2694,7 +2706,9 @@ impl AppLogic for QuadpadApp {
             let Some(tab) = self.pad.tab_by_id(p.tabs[p.active]) else {
                 continue;
             };
-            let mut descriptor = tab.editor.descriptor(pane.editor_bounds);
+            let mut descriptor =
+                tab.editor
+                    .descriptor_at(pane.editor_bounds, frame.char_width, frame.line_height);
             descriptor.id = pane_editor_id(pane.id);
             tree.push(
                 pane_editor_id(pane.id),
