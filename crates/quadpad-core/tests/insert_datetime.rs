@@ -26,7 +26,7 @@ const ROWS: u16 = 16;
 const GTK_WIDTH: i32 = 600;
 const GTK_HEIGHT: i32 = 300;
 
-/// The length of `QuadpadApp::datetime_shortcut`'s `"%I:%M %p %m/%d/%Y"`
+/// The length of `Command::InsertDateTime`'s `"%I:%M %p %m/%d/%Y"`
 /// format, always exactly this long — see this module's doc.
 const TIMESTAMP_LEN: usize = 19;
 
