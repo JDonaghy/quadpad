@@ -1,7 +1,7 @@
 //! Black-box word wrap test: drives [`QuadpadApp`] through both headless
 //! conformance drivers and asserts on what each renders.
 //!
-//! Alt+Z (`QuadpadApp::wrap_shortcut`) flips the editor view's soft
+//! Alt+Z (`Command::ToggleWordWrap`) flips the editor view's soft
 //! wrap; `quadraui::app::EditorWidget` does the wrapping itself. This
 //! test exercises the wiring: a line longer than the viewport runs off
 //! the right edge (horizontally scrolled to the cursor) with wrap off,

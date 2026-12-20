@@ -10,7 +10,7 @@
 //! no-op. There is nothing for a zoom keybinding to change there.
 //!
 //! `GtkDriver::dispatch` repaints on `Reaction::Redraw`
-//! (`QuadpadApp::zoom_shortcut`'s own return), and that repaint is what
+//! (`QuadpadApp::run`'s own return), and that repaint is what
 //! re-measures `Backend::char_width`/`line_height` from whatever font
 //! `QuadpadApp::apply_zoom` just set — see `gtk::run::render_frame`,
 //! shared by the real runner and this headless driver alike. So reading

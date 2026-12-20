@@ -13,13 +13,14 @@ use quadraui::{
     DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, EditorHit, FR_PANEL_WIDTH,
     FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle,
     FrameTree, GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions,
-    Modifiers, MouseButton, NamedKey, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
+    Modifiers, MouseButton, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
     StatusBarSegment, Surface, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout,
     TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
 
+use crate::command::Command;
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
 use crate::layout::{Pane, PaneId, PaneLayout};
@@ -1306,7 +1307,7 @@ impl Scratchpad {
     /// encoding, the (clickable) line-ending summary, and `Ln N, Col M`.
     ///
     /// While Ctrl+G's built-in `:` command line is open (see
-    /// [`QuadpadApp::goto_line_shortcut`]), the right side shows its
+    /// [`Command::GoToLine`]), the right side shows its
     /// glyph plus whatever has been typed so far instead — the same
     /// full-replacement `examples/common/editor_widget.rs` itself uses
     /// for `EditorWidget::prompt_kind`/`prompt_input`, since the prompt
@@ -1971,199 +1972,90 @@ impl QuadpadApp {
         }
     }
 
-    /// Ctrl+F opens the overlay; Ctrl+H opens it with the replace row
-    /// shown; F3/Shift+F3 step to the next/previous match. `None` for
-    /// every other key, so the caller falls back to its normal dispatch.
-    fn find_shortcut(
-        &mut self,
-        key: &Key,
-        modifiers: Modifiers,
-        backend: &mut dyn Backend,
-    ) -> Option<Reaction> {
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        match key {
-            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'f') => {
-                Some(self.open_find(false, backend))
-            }
-            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'h') => {
-                Some(self.open_find(true, backend))
-            }
-            Key::Named(NamedKey::F(3)) => Some(self.find_next(!modifiers.shift, backend)),
-            _ => None,
-        }
-    }
-
-    /// Ctrl+O opens a file; Ctrl+S saves the active tab (Save As, if it
-    /// has no file yet); Ctrl+Shift+S always asks for a destination.
-    /// `None` for every other key, so the caller falls back to its
-    /// normal dispatch — matching [`Self::find_shortcut`]'s own shape,
-    /// since both intercept ahead of [`Scratchpad`]'s own key handling
-    /// for the same reason: neither the tab strip's
-    /// [`Scratchpad::global_shortcut`] nor a focused [`EditorWidget`]
-    /// has a [`Backend`] to show a dialog through.
-    fn file_shortcut(
-        &mut self,
-        key: &Key,
-        modifiers: Modifiers,
-        backend: &mut dyn Backend,
-    ) -> Option<Reaction> {
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        if !ctrl {
-            return None;
-        }
-        match key {
-            Key::Char(c) if c.eq_ignore_ascii_case(&'o') => Some(self.open_file(backend)),
-            Key::Char(c) if modifiers.shift && c.eq_ignore_ascii_case(&'s') => {
-                self.save_active_as(backend);
-                Some(Reaction::Redraw)
-            }
-            Key::Char(c) if c.eq_ignore_ascii_case(&'s') => {
+    /// Runs one [`Command`] — the single place each user action is
+    /// implemented, whether a key chord ([`Self::key_command`]), the
+    /// markdown-preview accelerator, a status bar click or a menu item
+    /// asked for it.
+    ///
+    /// Undo, redo, cut, copy, paste and select-all reach the focused
+    /// editor through its own keymap when typed, and here return
+    /// [`Reaction::Continue`] without doing anything:
+    /// [`quadraui::app::EditorWidget`] has no keymap-neutral entry point
+    /// for them yet, and a chord synthesized on their behalf would mean
+    /// something else in Vim mode.
+    pub fn run(&mut self, command: Command, backend: &mut dyn Backend) -> Reaction {
+        match command {
+            Command::New => self.pad.open_tab(),
+            Command::Open => return self.open_file(backend),
+            Command::Save => {
                 self.save_active(backend);
-                Some(Reaction::Redraw)
             }
-            _ => None,
+            Command::SaveAs => {
+                self.save_active_as(backend);
+            }
+            Command::CloseTab => {
+                return self.request_close_tab(self.pad.active_tab_id(), backend);
+            }
+            Command::Undo
+            | Command::Redo
+            | Command::Cut
+            | Command::Copy
+            | Command::Paste
+            | Command::SelectAll => return Reaction::Continue,
+            Command::Find => return self.open_find(false, backend),
+            Command::Replace => return self.open_find(true, backend),
+            Command::FindNext => return self.find_next(true, backend),
+            Command::FindPrevious => return self.find_next(false, backend),
+            // Opens the active tab's built-in `:` command line rather
+            // than a dialog of its own: a bare line number there
+            // (`quadraui_editor::ex::BuiltinSet::GOTO_LINE`, on by
+            // default) moves the cursor in one submit, and the editor
+            // closes the prompt itself.
+            Command::GoToLine => self.pad.active_tab_mut().editor.open_command_line(),
+            // Notepad's own format, inserted as one undo step.
+            Command::InsertDateTime => {
+                let text = jiff::ZonedDateTime::now()
+                    .strftime("%I:%M %p %m/%d/%Y")
+                    .to_string();
+                self.pad.active_tab_mut().insert_text_at_cursor(&text);
+            }
+            Command::ToggleWordWrap => self.toggle_word_wrap(),
+            Command::ZoomIn => {
+                self.zoom_steps += 1;
+                self.apply_zoom(backend);
+            }
+            Command::ZoomOut => {
+                self.zoom_steps -= 1;
+                self.apply_zoom(backend);
+            }
+            Command::ZoomReset => {
+                self.zoom_steps = 0;
+                self.apply_zoom(backend);
+            }
+            Command::ToggleMarkdownPreview => self.pad.toggle_preview(),
+            Command::SplitRight => self.pad.split_editor(),
+            Command::NextTab => self.pad.cycle(1),
+            Command::PrevTab => self.pad.cycle(-1),
+            Command::CycleLineEnding => {
+                let tab = self.pad.active_tab_mut();
+                let next = tab.line_endings.default_ending().next();
+                tab.line_endings.convert_to(next);
+            }
+            Command::ToggleKeymap => self.toggle_keymap(),
         }
+        Reaction::Redraw
     }
 
-    /// Ctrl+W on a modified tab: asks whether to save, through
-    /// [`Self::request_close_tab`]. `None` for every other key (including
-    /// Ctrl+W on a tab with no unsaved edits), so the caller falls back
-    /// to [`Scratchpad::global_shortcut`]'s own unconditional close —
-    /// intercepted here, ahead of it, for the same reason
-    /// [`Self::file_shortcut`]/[`Self::find_shortcut`] already are:
-    /// neither the tab strip nor a focused [`EditorWidget`] has a
-    /// [`Backend`] to show a dialog through.
-    fn close_shortcut(
+    /// A key press quadpad itself claims ahead of the focused editor —
+    /// [`Command::from_key`]'s chord, run through [`Self::run`] — or
+    /// `None` to leave the key to the editor.
+    fn key_command(
         &mut self,
         key: &Key,
         modifiers: Modifiers,
         backend: &mut dyn Backend,
     ) -> Option<Reaction> {
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        if !ctrl {
-            return None;
-        }
-        match key {
-            Key::Char(c)
-                if c.eq_ignore_ascii_case(&'w')
-                    && self.pad.tab_is_modified(self.pad.active_tab_id()) =>
-            {
-                Some(self.request_close_tab(self.pad.active_tab_id(), backend))
-            }
-            _ => None,
-        }
-    }
-
-    /// Ctrl+N (a new unnamed scratchpad), an unmodified Ctrl+W (closes
-    /// outright — a modified one is [`Self::close_shortcut`]'s prompt,
-    /// intercepted ahead of this), Ctrl+\ ([`Scratchpad::split_editor`]'s
-    /// "same buffer in two groups" — VS Code's own chord for "Split
-    /// Editor") and Ctrl+Tab/Ctrl+Shift+Tab (cycle the focused pane's
-    /// active tab). `None` for every other key, matching
-    /// [`Self::close_shortcut`]/[`Self::file_shortcut`]'s own shape —
-    /// these three used to be [`Scratchpad`]'s own tab-strip `Node`
-    /// handler, back when a `quadraui::app::View` tree routed them; with
-    /// nothing left implementing `View`, [`Self::handle`] matches them
-    /// directly instead, in the same position in its own shortcut chain
-    /// that handler held.
-    fn tab_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
-        if let Some(delta) = quadraui::Workspace::cycle_delta(key, modifiers) {
-            self.pad.cycle(delta);
-            return Some(Reaction::Redraw);
-        }
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        if !ctrl {
-            return None;
-        }
-        match key {
-            Key::Char(c) if c.eq_ignore_ascii_case(&'n') => {
-                self.pad.open_tab();
-                Some(Reaction::Redraw)
-            }
-            Key::Char(c) if c.eq_ignore_ascii_case(&'w') => {
-                self.pad.close_tab(self.pad.active_tab_id());
-                Some(Reaction::Redraw)
-            }
-            Key::Char('\\') => {
-                self.pad.split_editor();
-                Some(Reaction::Redraw)
-            }
-            _ => None,
-        }
-    }
-
-    /// Ctrl+G (#13): opens the active tab's built-in `:` command line —
-    /// [`quadraui::app::EditorWidget::open_command_line`] — rather than a
-    /// bespoke dialog: a bare line number there
-    /// ([`quadraui_editor::ex::BuiltinSet::GOTO_LINE`], on by default)
-    /// already moves the cursor to it in one submit, and `EditorWidget`
-    /// itself closes the prompt and applies the jump — nothing left for
-    /// this crate to do once it's open. [`Scratchpad::status_bar_node`]
-    /// shows the prompt's own glyph and typed-so-far text while it's
-    /// open, in place of the usual `Ln N, Col M`. `None` for every other
-    /// key, matching [`Self::find_shortcut`]/[`Self::file_shortcut`]'s
-    /// shape, though unlike them this needs no [`Backend`] — opening the
-    /// prompt is the already-focused [`quadraui::app::EditorWidget`]'s
-    /// own state, not a new widget to focus.
-    fn goto_line_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        match key {
-            Key::Char(c) if ctrl && c.eq_ignore_ascii_case(&'g') => {
-                self.pad.active_tab_mut().editor.open_command_line();
-                Some(Reaction::Redraw)
-            }
-            _ => None,
-        }
-    }
-
-    /// F5 (#13): inserts the current local date and time at the cursor,
-    /// as one undo step — Notepad's own F5, which fires on its own with
-    /// no modifier.
-    fn datetime_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
-        if modifiers != Modifiers::default() || !matches!(key, Key::Named(NamedKey::F(5))) {
-            return None;
-        }
-        let text = jiff::ZonedDateTime::now()
-            .strftime("%I:%M %p %m/%d/%Y")
-            .to_string();
-        self.pad.active_tab_mut().insert_text_at_cursor(&text);
-        Some(Reaction::Redraw)
-    }
-
-    /// Alt+Z toggles word wrap — see [`Self::toggle_word_wrap`]. `None`
-    /// for every other key.
-    fn wrap_shortcut(&mut self, key: &Key, modifiers: Modifiers) -> Option<Reaction> {
-        let alt_only = modifiers.alt && !modifiers.ctrl && !modifiers.cmd;
-        if !alt_only || !matches!(key, Key::Char('z') | Key::Char('Z')) {
-            return None;
-        }
-        self.toggle_word_wrap();
-        Some(Reaction::Redraw)
-    }
-
-    /// Ctrl+Plus/Ctrl+Minus/Ctrl+0 (#13): steps [`Self::zoom_steps`] and
-    /// re-applies it — see [`Self::apply_zoom`]. `=`/`+` share a key on
-    /// every keyboard this binds against (US layout's `+` is Shift+`=`,
-    /// and other layouts vary too), so both chars zoom in; likewise
-    /// `-`/`_` both zoom out. `None` for every other key.
-    fn zoom_shortcut(
-        &mut self,
-        key: &Key,
-        modifiers: Modifiers,
-        backend: &mut dyn Backend,
-    ) -> Option<Reaction> {
-        let ctrl = (modifiers.ctrl || modifiers.cmd) && !modifiers.alt;
-        if !ctrl {
-            return None;
-        }
-        match key {
-            Key::Char('=') | Key::Char('+') => self.zoom_steps += 1,
-            Key::Char('-') | Key::Char('_') => self.zoom_steps -= 1,
-            Key::Char('0') => self.zoom_steps = 0,
-            _ => return None,
-        }
-        self.apply_zoom(backend);
-        Some(Reaction::Redraw)
+        Command::from_key(key, modifiers).map(|command| self.run(command, backend))
     }
 
     /// Applies [`Self::zoom_steps`] on top of `backend`'s own default
@@ -2356,12 +2248,10 @@ impl QuadpadApp {
         }
     }
 
-    /// Ctrl+W (via [`Self::close_shortcut`]) or a tab-strip close click
-    /// (via [`Self::handle`]'s own `TabGroupEvent::TabClosed`
-    /// interception) on `tab_id`: both callers only reach this once
-    /// [`Scratchpad::tab_is_modified`] is already true, but it is
-    /// checked again here too, so closing a tab that turns out to be
-    /// clean (or already gone) just closes it outright with no prompt.
+    /// [`Command::CloseTab`] (Ctrl+W) or a tab-strip close click (via
+    /// [`Self::handle`]'s own `TabGroupEvent::TabClosed` interception)
+    /// on `tab_id`. A tab with unsaved edits asks first; a clean tab (or
+    /// one already gone) just closes outright with no prompt.
     ///
     /// Focuses `tab_id` before prompting, so the prompt's `tab_name` and
     /// — on `Save` — [`Self::save_active`]'s own target are both this
@@ -2465,7 +2355,7 @@ impl QuadpadApp {
                 };
                 // A click on a *modified* tab's close button needs the
                 // same save prompt Ctrl+W gets from
-                // `Self::close_shortcut`. A clean tab (or one that turns
+                // `Command::CloseTab`. A clean tab (or one that turns
                 // out not to exist) just closes outright.
                 let reaction = if self.pad.tab_is_modified(tab_id) {
                     self.request_close_tab(tab_id, backend)
@@ -3020,18 +2910,9 @@ impl AppLogic for QuadpadApp {
                 key,
                 modifiers,
                 repeat: _,
-            } => match self
-                .close_shortcut(&key, modifiers, backend)
-                .or_else(|| self.file_shortcut(&key, modifiers, backend))
-                .or_else(|| self.find_shortcut(&key, modifiers, backend))
-                .or_else(|| self.zoom_shortcut(&key, modifiers, backend))
-                .or_else(|| self.wrap_shortcut(&key, modifiers))
-                .or_else(|| self.goto_line_shortcut(&key, modifiers))
-                .or_else(|| self.datetime_shortcut(&key, modifiers))
-                .or_else(|| self.tab_shortcut(&key, modifiers))
-            {
+            } => match self.key_command(&key, modifiers, backend) {
                 Some(reaction) => reaction,
-                // Every shortcut above declined, and nothing else
+                // No command claimed the chord, and nothing else
                 // registered in `Self::frame_tree` claimed it either
                 // (`TabGroup`/the status bar take no keys of their own;
                 // `FindReplacePanel` would have arrived as its own
@@ -3051,20 +2932,18 @@ impl AppLogic for QuadpadApp {
                 if id == WidgetId::new(STATUS_BAR_ID) =>
             {
                 if seg_id == WidgetId::new(KEYMAP_ACTION_ID) {
-                    self.toggle_keymap();
+                    self.run(Command::ToggleKeymap, backend)
                 } else if seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) {
-                    let tab = self.pad.active_tab_mut();
-                    let next = tab.line_endings.default_ending().next();
-                    tab.line_endings.convert_to(next);
+                    self.run(Command::CycleLineEnding, backend)
+                } else {
+                    Reaction::Redraw
                 }
-                Reaction::Redraw
             }
             UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID => {
                 // Ctrl+Shift+V (#16) — see `Self::setup`'s registration
                 // for why this arrives as `Accelerator`, never a raw
                 // `KeyPressed`.
-                self.pad.toggle_preview();
-                Reaction::Redraw
+                self.run(Command::ToggleMarkdownPreview, backend)
             }
             UiEvent::OpenRequested { files, .. } => {
                 // `urls` is ignored — quadpad opens files, not links. A

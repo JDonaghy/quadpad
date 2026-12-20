@@ -4,6 +4,7 @@
 //! binaries are thin wiring around it.
 
 mod app;
+mod command;
 mod encoding;
 mod find;
 mod layout;
@@ -11,6 +12,7 @@ mod persistence;
 mod settings;
 
 pub use app::{QuadpadApp, TAB_GROUP_ID};
+pub use command::Command;
 pub use encoding::{
     DecodeError, DecodedText, Encoding, LineEnding, LineEndingSummary, LineEndings, decode, encode,
 };

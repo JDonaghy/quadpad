@@ -2,7 +2,7 @@
 //! both headless conformance drivers and asserts on what each renders.
 //!
 //! Ctrl+G opens `quadraui::app::EditorWidget`'s own built-in `:` command
-//! line (`QuadpadApp::goto_line_shortcut`); typing a bare line number
+//! line (`Command::GoToLine`); typing a bare line number
 //! and Enter is that widget's existing
 //! `quadraui_editor::ex::BuiltinSet::GOTO_LINE` behaviour, not anything
 //! `quadpad_core` implements itself. This test exercises the wiring —
