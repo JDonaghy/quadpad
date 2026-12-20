@@ -9,12 +9,12 @@ use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::compose::TabDropInstruction;
 use quadraui::{
     Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DROP_OVERLAY_ZONE_ID,
-    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, FR_PANEL_WIDTH, FileDialogOptions,
-    FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle, FrameTree,
-    GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions, Modifiers,
-    NamedKey, Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabGroup,
-    TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout, TabGroupState, TabGroupTab, TextDisplay,
-    TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
+    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, EditorHit, FR_PANEL_WIDTH,
+    FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle,
+    FrameTree, GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions,
+    Modifiers, MouseButton, NamedKey, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
+    StatusBarSegment, Surface, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout,
+    TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
@@ -2310,21 +2310,20 @@ impl QuadpadApp {
     }
 
     /// One `UiEvent::Editor` reported by a pane's own editor body —
-    /// focuses that pane, the same way a tab-strip click does.
-    ///
-    /// Does not place the cursor, extend a selection, select a
-    /// double-clicked word or scroll the wheel: `quadraui::app::EditorWidget`
-    /// only applies that kind of input through
-    /// [`quadraui::app::EditorWidget::update`]'s `EditorInput`, and the
-    /// only public `EditorInput` constructor is
-    /// [`quadraui::app::EditorInput::key`] — the pointer/wheel
-    /// `InputKind` variants and `input_for` that build the rest are
-    /// private, reachable only through `EditorWidget::node`'s own
-    /// `quadraui::app::Node`-hosted wiring, which a `TabGroup` pane body
-    /// (not a `View`) never uses. See the `BLOCKED_ON_UPSTREAM` request
-    /// for a public constructor; until that lands, clicking, dragging,
-    /// double-clicking and wheel-scrolling inside a pane body only
-    /// focus it, with no other effect.
+    /// focuses that pane, the same way a tab-strip click does, then
+    /// translates the gesture into an [`EditorInput`] and applies it to
+    /// that pane's own active tab, the same translation
+    /// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
+    /// runs for a `View`-hosted editor: a left press (or a drag, which
+    /// reports as a `Move` while the press is captured) places the
+    /// cursor, extending the selection instead of replacing it when
+    /// Shift is held (a press) or always (a drag); a double-click
+    /// selects the word, whitespace or punctuation run under it; and a
+    /// non-zero wheel `dy` scrolls three lines, the same direction and
+    /// step `input_for` uses. A scrollbar-track gesture
+    /// (`EditorEvent::Scrollbar`) has no `EditorInput` of its own either
+    /// way — `EditorWidget::update` never handles it — so it only
+    /// focuses the pane, same as before this translated anything.
     fn handle_editor_event(
         &mut self,
         id: WidgetId,
@@ -2336,7 +2335,12 @@ impl QuadpadApp {
         };
         self.pad.focused_pane = pane;
         backend.set_focus(Some(id));
-        let _ = event;
+        let Some(input) = editor_input_for(&event) else {
+            return Reaction::Redraw;
+        };
+        let tab = self.pad.active_tab_mut();
+        tab.editor.update(input);
+        tab.resync_line_endings();
         Reaction::Redraw
     }
 
@@ -2374,6 +2378,68 @@ impl QuadpadApp {
         let tab = self.pad.active_tab_mut();
         tab.editor.update(EditorInput::key(key, modifiers));
         tab.resync_line_endings();
+    }
+}
+
+/// `event`'s own [`quadraui::app::EditorInput`], if it has one — the
+/// same `EditorEvent::Pointer`/`EditorEvent::Wheel` translation
+/// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
+/// runs for a `View`-hosted editor, built here with the public
+/// [`EditorInput::place`]/[`EditorInput::select_word`]/[`EditorInput::scroll`]
+/// constructors instead, since a `TabGroup` pane body is not a `View`.
+/// `EditorEvent::Scrollbar` has no `EditorInput` either way (`input_for`
+/// itself never maps it, so `EditorWidget::update` never scrolls from
+/// one), so this returns `None` for it, same as a hit outside the text
+/// area or gutter ([`EditorHit::VScrollbar`]/[`EditorHit::HScrollbar`]/
+/// [`EditorHit::Empty`]) and every `PointerKind` but a left press, a
+/// drag's `Move`, or a left double-click.
+fn editor_input_for(event: &EditorEvent) -> Option<EditorInput> {
+    match event {
+        EditorEvent::Pointer {
+            hit,
+            col,
+            kind: PointerKind::DoubleClick(MouseButton::Left),
+            mods,
+        } => {
+            let line = match hit {
+                EditorHit::BufferPos { line, .. } => *line,
+                EditorHit::Gutter { line_idx, .. } => *line_idx,
+                _ => return None,
+            };
+            let col = if matches!(hit, EditorHit::Gutter { .. }) {
+                0
+            } else {
+                *col
+            };
+            Some(EditorInput::select_word(line, col, mods.shift))
+        }
+        EditorEvent::Pointer {
+            hit,
+            col,
+            kind,
+            mods,
+        } => {
+            let line = match hit {
+                EditorHit::BufferPos { line, .. } => *line,
+                EditorHit::Gutter { line_idx, .. } => *line_idx,
+                _ => return None,
+            };
+            let extend = match kind {
+                PointerKind::Down(MouseButton::Left) => mods.shift,
+                PointerKind::Move => true,
+                _ => return None,
+            };
+            let col = if matches!(hit, EditorHit::Gutter { .. }) {
+                0
+            } else {
+                *col
+            };
+            Some(EditorInput::place(line, col, extend))
+        }
+        EditorEvent::Wheel { dy, .. } if *dy != 0.0 => {
+            Some(EditorInput::scroll(if *dy > 0.0 { -3 } else { 3 }))
+        }
+        _ => None,
     }
 }
 
