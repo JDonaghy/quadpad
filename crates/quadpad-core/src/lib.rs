@@ -8,6 +8,7 @@ mod command;
 mod encoding;
 mod find;
 mod layout;
+mod menu;
 mod persistence;
 mod settings;
 
