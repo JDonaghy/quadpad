@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use quadraui::app::{EditorInput, EditorWidget};
@@ -17,7 +18,7 @@ use quadraui::{
     TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
-use quadraui_text::{Edit, Pos, Selection, Selections};
+use quadraui_text::{Edit, Pos, Range, Selection, Selections};
 
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
@@ -167,8 +168,11 @@ const ZOOM_MIN_PT: f32 = 6.0;
 /// could usefully show a line of.
 const ZOOM_MAX_PT: f32 = 96.0;
 
-/// One scratchpad tab's own editing session, independent of every other
-/// tab's.
+/// One scratchpad tab's own editing session — independent of every
+/// other tab's, except a [`Self::duplicate_view`] sibling, which aliases
+/// the same `quadraui_editor::Editor` session and document (see that
+/// method's own doc) and is kept describing the same document by
+/// [`Scratchpad::sync_shared_tab_state`].
 struct Tab {
     /// Stable across this tab's whole lifetime — [`persistence::Store`]
     /// uses it as the buffer file's name, so renaming it is not an
@@ -251,6 +255,25 @@ struct Tab {
     preview_scroll: usize,
 }
 
+/// The fields that describe a [`Tab`]'s *document* rather than its own
+/// view of it — path, encoding, line endings, and the disk/save/conflict
+/// bookkeeping. [`Tab::duplicate_view`] seeds these once onto a second
+/// tab aliasing the same document; [`Tab::shared_state`]/
+/// [`Tab::apply_shared_state`] are how [`Scratchpad::sync_shared_tab_state`]
+/// keeps every such pair equal afterwards too, since nothing here is true
+/// of one tab without being equally true of every other tab describing
+/// the same underlying buffer.
+struct SharedTabState {
+    path: Option<PathBuf>,
+    encoding: Encoding,
+    line_endings: LineEndings,
+    missing: bool,
+    conflict: bool,
+    known_disk_text: Option<String>,
+    saved_node_id: Option<usize>,
+    restored_dirty: bool,
+}
+
 /// A fresh keymap of kind `keymap`, for a new editor or a runtime switch.
 fn make_keymap(keymap: KeymapSetting) -> Box<dyn Keymap> {
     match keymap {
@@ -278,6 +301,27 @@ fn keymap_of(editor: &EditorWidget) -> KeymapSetting {
 /// having to clear undo history to fake a clean state.
 fn new_editor(text: &str, keymap: KeymapSetting) -> EditorWidget {
     EditorWidget::new_with_undo_kind(EDITOR_ID, text, make_keymap(keymap), UndoKind::Tree)
+}
+
+/// Replaces `doc`'s entire content with `text`, as one undo step — used
+/// in place of rebuilding a fresh [`EditorWidget`] wherever the document
+/// might be [`Tab::shares_document_with`] another tab's own: swapping the
+/// widget would own a brand new session, severing that aliasing, where
+/// editing the shared [`quadraui_editor::Document`] in place keeps every
+/// view that aliases it — [`Tab::check_external_change`]'s own reload is
+/// the one caller today.
+fn replace_all_text(doc: &mut quadraui_editor::Document, text: &str) {
+    doc.begin_undo_group();
+    let last_line = doc.line_count().saturating_sub(1);
+    let last_col = doc.line(last_line).map(|l| l.chars().count()).unwrap_or(0);
+    let end = Pos::new(last_line, last_col);
+    if end != Pos::new(0, 0) {
+        let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
+    }
+    if !text.is_empty() {
+        let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
+    }
+    doc.end_undo_group();
 }
 
 impl Tab {
@@ -391,11 +435,14 @@ impl Tab {
     /// own cursor, selection and scroll already carried over (so the
     /// split opens showing exactly what was on screen, VS Code's own
     /// "Split Editor" convention), but is independent from that point
-    /// on. Every other field — path, encoding, line endings, disk
-    /// baseline, save point — starts out identical to `self`'s, since
-    /// both tabs describe the very same buffer; only the view and the
-    /// preview pane's own visibility (reset to closed) are per-tab from
-    /// the start.
+    /// on. Every other field this copies out of `self` — path, encoding,
+    /// line endings, disk baseline, save point — describes the document,
+    /// not this view, so it only starts out identical: nothing here keeps
+    /// it that way afterwards. [`Scratchpad::sync_shared_tab_state`] is
+    /// what does, every time one of these fields changes on either tab;
+    /// see [`Self::shared_state`]'s own doc. Only the view and the
+    /// preview pane's own visibility (reset to closed) are genuinely
+    /// per-tab, never synced.
     fn duplicate_view(&self, id: u64, keymap: KeymapSetting) -> Self {
         let source_view = self.editor.view_id();
         let (doc_id, selections, scroll_top, scroll_left) = {
@@ -417,20 +464,77 @@ impl Tab {
             view.set_scroll(scroll_top, scroll_left);
         }
         let editor = EditorWidget::from_shared_session(EDITOR_ID, shared, new_view);
-        Self {
+        let mut tab = Self {
             id,
             editor,
             encoding: self.encoding,
             line_endings: self.line_endings.clone(),
+            path: None,
+            missing: false,
+            conflict: false,
+            known_disk_text: None,
+            saved_node_id: None,
+            restored_dirty: false,
+            preview_visible: false,
+            preview_scroll: 0,
+        };
+        tab.apply_shared_state(&self.shared_state());
+        tab
+    }
+
+    /// This tab's own document, within its session — [`Self::shares_document_with`]'s
+    /// own identity, alongside the session itself.
+    fn doc_id(&self) -> quadraui_editor::DocumentId {
+        let view_id = self.editor.view_id();
+        self.editor
+            .session()
+            .view(view_id)
+            .map(|view| view.document())
+            .expect("a tab's own view is always open on its session")
+    }
+
+    /// Whether `self` and `other` are two [`Self::duplicate_view`] views
+    /// of the very same document: their editors alias the same
+    /// [`EditorWidget::shared_session`] *and* point at the same document
+    /// within it. Nothing but [`Self::duplicate_view`] ever hands two
+    /// tabs the same session, so the session check alone already rules
+    /// out every unrelated tab; the document check on top of it is
+    /// belt-and-braces for a session that someday holds more than one.
+    fn shares_document_with(&self, other: &Tab) -> bool {
+        Rc::ptr_eq(
+            &self.editor.shared_session(),
+            &other.editor.shared_session(),
+        ) && self.doc_id() == other.doc_id()
+    }
+
+    /// A snapshot of every field [`Self::duplicate_view`] seeds once from
+    /// the tab it copies — for [`Scratchpad::sync_shared_tab_state`] to
+    /// push onto every other tab [`Self::shares_document_with`] this one,
+    /// so they stay equal for the document's whole lifetime, not just at
+    /// split time.
+    fn shared_state(&self) -> SharedTabState {
+        SharedTabState {
             path: self.path.clone(),
+            encoding: self.encoding,
+            line_endings: self.line_endings.clone(),
             missing: self.missing,
             conflict: self.conflict,
             known_disk_text: self.known_disk_text.clone(),
             saved_node_id: self.saved_node_id,
             restored_dirty: self.restored_dirty,
-            preview_visible: false,
-            preview_scroll: 0,
         }
+    }
+
+    /// Applies a sibling's [`Self::shared_state`] onto this tab.
+    fn apply_shared_state(&mut self, state: &SharedTabState) {
+        self.path = state.path.clone();
+        self.encoding = state.encoding;
+        self.line_endings = state.line_endings.clone();
+        self.missing = state.missing;
+        self.conflict = state.conflict;
+        self.known_disk_text = state.known_disk_text.clone();
+        self.saved_node_id = state.saved_node_id;
+        self.restored_dirty = state.restored_dirty;
     }
 
     /// Clamps `pos` to a line/column this tab's current document can
@@ -453,14 +557,6 @@ impl Tab {
                 (head.line, head.col)
             })
             .unwrap_or((0, 0))
-    }
-
-    /// Whether this tab's editor soft-wraps long lines.
-    fn wrap(&self) -> bool {
-        self.editor
-            .session()
-            .view(self.editor.view_id())
-            .is_some_and(|v| v.wrap())
     }
 
     /// Turns soft wrap on or off for this tab's editor. Turning it on
@@ -625,7 +721,11 @@ impl Tab {
     /// undoable after it, unlike clearing it to fake a clean state would
     /// — and clears [`Self::missing`] and [`Self::conflict`], since a
     /// save just wrote the file back into existence at that same path,
-    /// resolving any conflict by overwriting whatever was there.
+    /// resolving any conflict by overwriting whatever was there. Updates
+    /// only `self` — [`Scratchpad::mark_saved`] is what also pushes this
+    /// same state onto every [`Self::shares_document_with`] sibling, so
+    /// saving through one view of a split buffer doesn't leave the other
+    /// still pointing at a stale path or dirty marker.
     fn mark_saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.missing = false;
@@ -644,13 +744,20 @@ impl Tab {
     /// unchanged clears [`Self::conflict`] too (a reverted external edit
     /// is unchanged again, by this same comparison, so the warning banner
     /// should not outlive it); changed while this tab has no unsaved
-    /// edits reloads it in place (the new text becomes both the live
-    /// document and the new clean point, like [`Self::from_opened`],
-    /// with the cursor and scroll clamped back to where they were rather
-    /// than reset to the top, same as [`Self::from_restored`]); changed
-    /// while this tab has unsaved edits leaves both sides alone and only
-    /// sets [`Self::conflict`], per CLAUDE.md's "never overwrite either
-    /// side".
+    /// edits reloads it in place via [`replace_all_text`] — edited inside
+    /// this tab's own shared document rather than built as a fresh
+    /// [`EditorWidget`], so a [`Self::shares_document_with`] sibling's
+    /// view reloads right along with it instead of being left on a
+    /// session this tab no longer shares — with the new text becoming
+    /// the new clean point, and the cursor and scroll clamped back to
+    /// where they were rather than reset to the top, same as
+    /// [`Self::from_restored`]; changed while this tab has unsaved edits
+    /// leaves both sides alone and only sets [`Self::conflict`], per
+    /// CLAUDE.md's "never overwrite either side". Either way,
+    /// [`Scratchpad::check_external_changes`] is what pushes the result
+    /// onto any sibling's own [`Self::path`]/[`Self::missing`]/
+    /// [`Self::conflict`]/[`Self::known_disk_text`]/[`Self::saved_node_id`],
+    /// which this method only ever updates for `self`.
     fn check_external_change(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
@@ -677,14 +784,14 @@ impl Tab {
         }
         let cursor = self.cursor();
         let scroll = self.scroll();
-        let wrap = self.wrap();
-        self.editor = new_editor(&decoded.text, keymap_of(&self.editor));
-        self.set_wrap(wrap);
+        if let Some(mut doc) = self.document_mut() {
+            replace_all_text(&mut doc, &decoded.text);
+        }
         self.encoding = decoded.encoding;
         self.line_endings = decoded.endings;
         self.missing = false;
         self.conflict = false;
-        self.saved_node_id = None;
+        self.saved_node_id = self.document().and_then(|doc| doc.undo_tree_current_id());
         self.restored_dirty = false;
         self.known_disk_text = Some(decoded.text);
         let (line, col) = self.clamp_pos(cursor);
@@ -950,13 +1057,73 @@ impl Scratchpad {
         self.focused_pane = new_pane;
     }
 
+    /// Every other open tab [`Tab::shares_document_with`] `tab_id` —
+    /// empty for a tab with no [`Tab::duplicate_view`] of its own.
+    fn sibling_ids(&self, tab_id: u64) -> Vec<u64> {
+        let Some(source) = self.tab_by_id(tab_id) else {
+            return Vec::new();
+        };
+        self.tabs
+            .iter()
+            .filter(|t| t.id != tab_id && t.shares_document_with(source))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Pushes `tab_id`'s own [`Tab::shared_state`] onto every tab
+    /// [`Self::sibling_ids`] names — the fix for every place a plain
+    /// per-`Tab` field update (a save, an external reload, …) would
+    /// otherwise leave a [`Tab::duplicate_view`] sibling holding a stale
+    /// path, disk baseline or dirty marker for the very same document.
+    /// A no-op once `tab_id` has no siblings.
+    fn sync_shared_tab_state(&mut self, tab_id: u64) {
+        let siblings = self.sibling_ids(tab_id);
+        if siblings.is_empty() {
+            return;
+        }
+        let Some(state) = self.tab_by_id(tab_id).map(Tab::shared_state) else {
+            return;
+        };
+        for id in siblings {
+            if let Some(tab) = self.tab_by_id_mut(id) {
+                tab.apply_shared_state(&state);
+            }
+        }
+    }
+
+    /// [`Self::write_active_to`]'s own save, plus [`Self::sync_shared_tab_state`]
+    /// so a [`Tab::duplicate_view`] sibling of `tab_id` picks up the same
+    /// path and clean point instead of still showing `●` (or, for an
+    /// until-now-`Untitled` buffer, still having no path of its own at
+    /// all) for a document that was in fact just saved through its twin.
+    fn mark_saved(&mut self, tab_id: u64, path: PathBuf) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.mark_saved(path);
+        }
+        self.sync_shared_tab_state(tab_id);
+    }
+
     /// `QuadpadApp::handle`'s `WindowFocused(true)` response: checks
     /// every file-backed tab against its own file, not just the active
     /// one — see [`Tab::check_external_change`] for what each tab does
-    /// with what it finds.
+    /// with what it finds. Runs at most once per document: a
+    /// [`Tab::duplicate_view`] sibling of a tab already checked this pass
+    /// is skipped and instead given the same result via
+    /// [`Self::sync_shared_tab_state`], rather than re-reading (and,
+    /// on a reload, re-replacing) the same file's content a second time.
     fn check_external_changes(&mut self) {
-        for tab in &mut self.tabs {
-            tab.check_external_change();
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let mut already_checked: Vec<u64> = Vec::new();
+        for id in ids {
+            if already_checked.contains(&id) {
+                continue;
+            }
+            if let Some(tab) = self.tab_by_id_mut(id) {
+                tab.check_external_change();
+            }
+            already_checked.extend(self.sibling_ids(id));
+            already_checked.push(id);
+            self.sync_shared_tab_state(id);
         }
     }
 
@@ -2133,12 +2300,15 @@ impl QuadpadApp {
     /// tab's own state untouched rather than claiming a save that
     /// didn't happen, and shows a message dialog so the user isn't left
     /// guessing why Ctrl+S did nothing. Returns whether the write
-    /// succeeded.
+    /// succeeded. Goes through [`Scratchpad::mark_saved`], not
+    /// [`Tab::mark_saved`] directly, so a [`Tab::duplicate_view`] sibling
+    /// of the active tab is marked saved right along with it.
     fn write_active_to(&mut self, backend: &mut dyn Backend, path: PathBuf) -> bool {
         let bytes = self.pad.active_tab().encode_bytes();
         match persistence::save_file(&path, &bytes) {
             Ok(()) => {
-                self.pad.active_tab_mut().mark_saved(path);
+                let tab_id = self.pad.active_tab_id();
+                self.pad.mark_saved(tab_id, path);
                 true
             }
             Err(err) => {
@@ -3360,6 +3530,92 @@ mod tests {
             pad.tabs[0].id,
             "the reset tab must be the one left active"
         );
+    }
+
+    /// Regression test for a [`Tab::duplicate_view`] sibling left dirty
+    /// and pathless after a save through the other tab: saving via
+    /// [`Scratchpad::mark_saved`] (what [`QuadpadApp::write_active_to`]
+    /// goes through) must clear `is_modified` and adopt the new path for
+    /// both tabs, not just the one Ctrl+S was pressed in.
+    #[test]
+    fn saving_one_split_view_clears_modified_and_adopts_the_path_on_the_other_too() {
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
+        pad.split_editor();
+        assert_eq!(pad.tabs.len(), 2);
+        let original_id = pad.tabs.iter().find(|t| t.id == 0).unwrap().id;
+        let duplicate_id = pad.tabs.iter().find(|t| t.id != 0).unwrap().id;
+
+        pad.active_tab_mut()
+            .editor
+            .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert!(
+            pad.tab_by_id(original_id).unwrap().is_modified(),
+            "editing through either view dirties both, since they share one document"
+        );
+        assert!(pad.tab_by_id(duplicate_id).unwrap().is_modified());
+
+        pad.mark_saved(pad.active_tab_id(), PathBuf::from("/tmp/split.txt"));
+
+        assert!(
+            !pad.tab_by_id(original_id).unwrap().is_modified(),
+            "a save through one view must clear the other view's modified marker too"
+        );
+        assert!(!pad.tab_by_id(duplicate_id).unwrap().is_modified());
+        assert_eq!(
+            pad.tab_by_id(original_id).unwrap().path.as_deref(),
+            Some(Path::new("/tmp/split.txt")),
+            "both tabs must adopt the saved path, even the one Ctrl+S wasn't pressed in"
+        );
+        assert_eq!(
+            pad.tab_by_id(duplicate_id).unwrap().path.as_deref(),
+            Some(Path::new("/tmp/split.txt"))
+        );
+    }
+
+    /// Regression test for an external reload through one
+    /// [`Tab::duplicate_view`] sibling leaving the other pointed at a
+    /// session it no longer shares: [`Scratchpad::check_external_changes`]
+    /// must keep both tabs' editors aliasing the same
+    /// `quadraui_editor::Editor`, with the reloaded text and a clean
+    /// modified marker on both sides.
+    #[test]
+    fn an_external_reload_through_one_split_view_reaches_the_other_without_breaking_the_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.txt");
+        std::fs::write(&path, "hello").unwrap();
+
+        let mut pad = Scratchpad::new(KeymapSetting::Vscode);
+        pad.tabs[0] = opened(0, path.to_str().unwrap(), "hello");
+        pad.split_editor();
+        let original_id = pad.tabs.iter().find(|t| t.id == 0).unwrap().id;
+        let duplicate_id = pad.tabs.iter().find(|t| t.id != 0).unwrap().id;
+        assert!(
+            pad.tab_by_id(original_id)
+                .unwrap()
+                .shares_document_with(pad.tab_by_id(duplicate_id).unwrap()),
+            "the split must start out aliasing one document"
+        );
+
+        std::fs::write(&path, "changed on disk").unwrap();
+        pad.check_external_changes();
+
+        assert_eq!(
+            pad.tab_by_id(original_id).unwrap().editor.text(),
+            "changed on disk"
+        );
+        assert_eq!(
+            pad.tab_by_id(duplicate_id).unwrap().editor.text(),
+            "changed on disk",
+            "the reload must land in the shared document, reaching the other view too"
+        );
+        assert!(
+            pad.tab_by_id(original_id)
+                .unwrap()
+                .shares_document_with(pad.tab_by_id(duplicate_id).unwrap()),
+            "the reload must not sever the alias by rebuilding one tab's own session"
+        );
+        assert!(!pad.tab_by_id(original_id).unwrap().is_modified());
+        assert!(!pad.tab_by_id(duplicate_id).unwrap().is_modified());
     }
 
     #[test]

@@ -605,18 +605,22 @@ fn scrolling_the_wheel_in_a_pane_body_scrolls_only_that_panes_view_on_both_drive
 }
 
 /// Ctrl+\ ("Split Editor") shows the active tab's own buffer a second
-/// time in a new sibling pane, and an edit typed into either view shows
-/// up in the other immediately — both widgets alias one
+/// time in a new sibling pane, and an edit typed into *either* view
+/// shows up in the other immediately — both widgets alias one
 /// `quadraui_editor::Editor` session through
 /// `EditorWidget::from_shared_session`. Checks `FrameInventory::count`
 /// (not just `screen_has`) so a regression that only painted one pane's
 /// body twice over, rather than genuinely two separate panes each
-/// showing the shared text, would still be caught.
+/// showing the shared text, would still be caught. Types into the
+/// newly-focused pane first, then clicks back into the original pane
+/// and types there too, so a fix that only keeps one direction of the
+/// alias working (e.g. the new tab aliasing the old one, but not vice
+/// versa) can't pass by accident.
 fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes<
     D: ConformanceDriver + DriverInput,
 >(
     d: &mut D,
-) -> (bool, bool, usize) {
+) -> (bool, bool, usize, usize) {
     d.type_text("shared");
     ConformanceDriver::ctrl_char(d, '\\');
     let two_panes = pane_body(1).is_some();
@@ -625,18 +629,26 @@ fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes<
     // Typed into whichever pane the split just focused — appends to the
     // one document both panes' own views now point at.
     d.type_text("!");
+    let painted_after_new_pane_edit = d.inventory().count("shared!");
+
+    // Clicks back into pane 0 (the original, now unfocused) and types
+    // there too — the other direction of the same alias.
+    let (center_x, center_y) = center_of(0);
+    d.click(center_x, center_y);
+    d.type_text("?");
 
     (
         two_panes,
         painted_twice_before,
-        d.inventory().count("shared!"),
+        painted_after_new_pane_edit,
+        d.inventory().count("shared!?"),
     )
 }
 
 #[test]
 fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes_on_both_drivers() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
-    let (two_panes, painted_twice_before, painted_twice_after) =
+    let (two_panes, painted_twice_before, painted_after_new_pane_edit, painted_after_both_edits) =
         splitting_the_editor_shows_the_same_buffer_live_in_both_panes(&mut tui);
     assert!(two_panes, "TUI: the split should create a second pane");
     assert!(
@@ -645,14 +657,20 @@ fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes_on_both_drivers
         tui.screen()
     );
     assert_eq!(
-        painted_twice_after,
+        painted_after_new_pane_edit,
         2,
-        "TUI: the edit typed after the split should show in both panes' own bodies:\n{}",
+        "TUI: the edit typed into the newly split pane should show in both panes' own bodies:\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        painted_after_both_edits,
+        2,
+        "TUI: the edit typed back into the original pane should show in both panes' own bodies too:\n{}",
         tui.screen()
     );
 
     let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
-    let (two_panes, painted_twice_before, painted_twice_after) =
+    let (two_panes, painted_twice_before, painted_after_new_pane_edit, painted_after_both_edits) =
         splitting_the_editor_shows_the_same_buffer_live_in_both_panes(&mut gtk);
     assert!(two_panes, "GTK: the split should create a second pane");
     assert!(
@@ -660,7 +678,109 @@ fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes_on_both_drivers
         "GTK: both panes should paint the pre-split text once each"
     );
     assert_eq!(
-        painted_twice_after, 2,
-        "GTK: the edit typed after the split should show in both panes' own bodies"
+        painted_after_new_pane_edit, 2,
+        "GTK: the edit typed into the newly split pane should show in both panes' own bodies"
+    );
+    assert_eq!(
+        painted_after_both_edits, 2,
+        "GTK: the edit typed back into the original pane should show in both panes' own bodies too"
+    );
+}
+
+/// A fresh, uniquely named temp directory inside the process's own
+/// current directory, so `quadraui`'s in-canvas file-picker walk (which
+/// resolves against the process's cwd, never a configured
+/// `initial_dir`) can actually find a fixture written under it — the
+/// same requirement `tests/open_save.rs`'s own `cwd_tempdir` documents.
+fn cwd_tempdir() -> tempfile::TempDir {
+    let cwd = std::env::current_dir().expect("current dir");
+    tempfile::Builder::new()
+        .prefix("quadpad_test_")
+        .tempdir_in(&cwd)
+        .expect("temp dir under cwd")
+}
+
+/// The scripted dialog events for typing `text` into the in-canvas file
+/// picker's query field, then confirming it — the same shape
+/// `tests/open_save.rs`'s own `dialog_type_and_enter` uses.
+fn dialog_type_and_enter(text: &str) -> Vec<UiEvent> {
+    let mut events: Vec<UiEvent> = text
+        .chars()
+        .map(|c| UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })
+        .collect();
+    events.push(UiEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    });
+    events
+}
+
+/// Saving through one pane of a split buffer must clear the modified
+/// marker (and adopt the saved path) on the *other* pane's own tab too —
+/// otherwise the sibling still shows `●` for text already on disk, and
+/// `Scratchpad::close_tab` still refuses to close it without a prompt.
+/// `TuiDriver`-only, like `tests/open_save.rs`'s own Ctrl+O/Ctrl+S
+/// scenarios: getting a real path onto a tab needs that file's own
+/// in-canvas picker, which only `TuiDriver` can script.
+#[test]
+fn saving_one_split_view_clears_the_modified_marker_on_the_other_view_too() {
+    let dir = cwd_tempdir();
+    let filename = "shared.txt";
+    std::fs::write(dir.path().join(filename), "original").expect("write fixture");
+
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    tui.queue_dialog_events(dialog_type_and_enter(filename));
+    tui.ctrl_char('o');
+    assert!(
+        tui.screen_has("original"),
+        "sanity: the file should have opened:\n{}",
+        tui.screen()
+    );
+
+    // `QuadpadApp::new` starts with one empty "Untitled" scratchpad;
+    // Ctrl+O opens the fixture alongside it rather than replacing it.
+    // Closing that first (unmodified, so no prompt) leaves pane 0 with
+    // just the fixture's own tab, so every tab index used below is
+    // unambiguous.
+    let (untitled_close_x, untitled_close_y) =
+        tab_close_center(0, 0).expect("the default Untitled tab has a close button");
+    tui.click(untitled_close_x, untitled_close_y);
+    assert!(
+        !tui.screen_has("Untitled"),
+        "the Untitled tab should be gone"
+    );
+
+    tui.ctrl_char('\\');
+    assert!(pane_body(1).is_some(), "the split created a second pane");
+    tui.type_text("!");
+    assert_eq!(
+        tui.inventory().count("●"),
+        2,
+        "both panes should show the modified marker right after the edit:\n{}",
+        tui.screen()
+    );
+
+    tui.ctrl_char('s');
+
+    assert_eq!(
+        tui.inventory().count("●"),
+        0,
+        "saving through one pane must clear the modified marker on both:\n{}",
+        tui.screen()
+    );
+
+    // The pane the save didn't happen in should now close with no
+    // prompt, since it is no longer modified either.
+    let (close_x, close_y) = tab_close_center(0, 0).expect("pane 0's own tab has a close button");
+    tui.click(close_x, close_y);
+    assert!(
+        pane_body(1).is_none(),
+        "the closed pane's tab had nothing left unsaved, so no prompt should have blocked it:\n{}",
+        tui.screen()
     );
 }
