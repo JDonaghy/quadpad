@@ -95,7 +95,7 @@ fn clicking_file_then_new_adds_an_untitled_tab_on_tui_and_gtk() {
 fn escape_closes_the_dropdown_untouched<D: ConformanceDriver>(d: &mut D) -> (bool, usize) {
     d.click_text("File");
     d.press_named(NamedKey::Escape);
-    (d.screen_has("New File"), d.inventory().count("Untitled"))
+    (d.screen_has("Save As…"), d.inventory().count("Untitled"))
 }
 
 #[test]
