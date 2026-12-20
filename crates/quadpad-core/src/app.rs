@@ -376,6 +376,63 @@ impl Tab {
         tab
     }
 
+    /// A second [`Tab`] over the same document as `self`, for
+    /// [`Scratchpad::split_editor`]'s "same buffer in two groups at
+    /// once": a fresh `quadraui_editor::View` on `self`'s own document, routed
+    /// through a new [`EditorWidget::from_shared_session`] that aliases
+    /// `self.editor`'s session rather than owning a new one. An edit
+    /// applied through either tab's [`EditorWidget::update`] (or any
+    /// other mutating method) is therefore visible through the other
+    /// immediately — the consistency `quadraui_editor::Editor::new_view`
+    /// already keeps for several views of one document, now spanning
+    /// two [`Tab`]s instead of needing both views inside a single one.
+    ///
+    /// `id` is the new tab's own id. The new view starts with `self`'s
+    /// own cursor, selection and scroll already carried over (so the
+    /// split opens showing exactly what was on screen, VS Code's own
+    /// "Split Editor" convention), but is independent from that point
+    /// on. Every other field — path, encoding, line endings, disk
+    /// baseline, save point — starts out identical to `self`'s, since
+    /// both tabs describe the very same buffer; only the view and the
+    /// preview pane's own visibility (reset to closed) are per-tab from
+    /// the start.
+    fn duplicate_view(&self, id: u64, keymap: KeymapSetting) -> Self {
+        let source_view = self.editor.view_id();
+        let (doc_id, selections, scroll_top, scroll_left) = {
+            let session = self.editor.session();
+            let view = session
+                .view(source_view)
+                .expect("a tab's own view is always open on its session");
+            (
+                view.document(),
+                view.selections().clone(),
+                view.scroll_top(),
+                view.scroll_left(),
+            )
+        };
+        let shared = self.editor.shared_session();
+        let new_view = shared.borrow_mut().new_view(doc_id, make_keymap(keymap));
+        if let Some(view) = shared.borrow_mut().view_mut(new_view) {
+            view.set_selections(selections);
+            view.set_scroll(scroll_top, scroll_left);
+        }
+        let editor = EditorWidget::from_shared_session(EDITOR_ID, shared, new_view);
+        Self {
+            id,
+            editor,
+            encoding: self.encoding,
+            line_endings: self.line_endings.clone(),
+            path: self.path.clone(),
+            missing: self.missing,
+            conflict: self.conflict,
+            known_disk_text: self.known_disk_text.clone(),
+            saved_node_id: self.saved_node_id,
+            restored_dirty: self.restored_dirty,
+            preview_visible: false,
+            preview_scroll: 0,
+        }
+    }
+
     /// Clamps `pos` to a line/column this tab's current document can
     /// actually hold.
     fn clamp_pos(&self, pos: (usize, usize)) -> (usize, usize) {
@@ -864,6 +921,33 @@ impl Scratchpad {
         let pane = self.focused_pane;
         let position = self.focused_pane().active + 1;
         self.layout.insert_tab(pane, position, id);
+    }
+
+    /// Ctrl+\ (VS Code's own "Split Editor" chord): shows the focused
+    /// pane's active tab's own buffer a second time, side by side in a
+    /// new sibling pane — the same buffer open in two groups at once,
+    /// [`Tab::duplicate_view`]'s duplicate rather than
+    /// [`Self::open_tab`]'s brand-new empty one. Both tabs share one
+    /// document (see that method's own doc for what that means), so an
+    /// edit through either view is visible through the other right
+    /// away. Always succeeds: the duplicate is inserted into the
+    /// focused pane right alongside the tab it copies before being
+    /// split off, so that pane always holds the two tabs
+    /// [`PaneLayout::split_pane`] requires.
+    fn split_editor(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let keymap = keymap_of(&self.active_tab().editor);
+        let duplicate = self.active_tab().duplicate_view(id, keymap);
+        self.push_tab(duplicate);
+        let pane = self.focused_pane;
+        let position = self.focused_pane().active + 1;
+        self.layout.insert_tab(pane, position, id);
+        let new_pane = self
+            .layout
+            .split_pane(pane, id, crate::layout::SplitDirection::Horizontal, false)
+            .expect("just inserted id into pane, which now holds at least 2 tabs");
+        self.focused_pane = new_pane;
     }
 
     /// `QuadpadApp::handle`'s `WindowFocused(true)` response: checks
@@ -1828,8 +1912,10 @@ impl QuadpadApp {
 
     /// Ctrl+N (a new unnamed scratchpad), an unmodified Ctrl+W (closes
     /// outright — a modified one is [`Self::close_shortcut`]'s prompt,
-    /// intercepted ahead of this) and Ctrl+Tab/Ctrl+Shift+Tab (cycle the
-    /// focused pane's active tab). `None` for every other key, matching
+    /// intercepted ahead of this), Ctrl+\ ([`Scratchpad::split_editor`]'s
+    /// "same buffer in two groups" — VS Code's own chord for "Split
+    /// Editor") and Ctrl+Tab/Ctrl+Shift+Tab (cycle the focused pane's
+    /// active tab). `None` for every other key, matching
     /// [`Self::close_shortcut`]/[`Self::file_shortcut`]'s own shape —
     /// these three used to be [`Scratchpad`]'s own tab-strip `Node`
     /// handler, back when a `quadraui::app::View` tree routed them; with
@@ -1852,6 +1938,10 @@ impl QuadpadApp {
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'w') => {
                 self.pad.close_tab(self.pad.active_tab_id());
+                Some(Reaction::Redraw)
+            }
+            Key::Char('\\') => {
+                self.pad.split_editor();
                 Some(Reaction::Redraw)
             }
             _ => None,
