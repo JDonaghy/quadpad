@@ -119,9 +119,14 @@ fn pane_preview_id(pane: PaneId) -> WidgetId {
 
 /// The rect [`QuadpadApp::menu`]'s bar paints into and is routed
 /// against: the full window width, above everything else, one
-/// [`resolve_bar_height`] row tall — computed fresh from `backend`
-/// rather than cached, since both [`QuadpadApp::render`] and
-/// [`QuadpadApp::handle`] already have one in hand.
+/// [`resolve_bar_height`] row tall — computed fresh from the caller's
+/// own viewport width and chrome line height rather than cached, since
+/// both [`QuadpadApp::render`] and [`QuadpadApp::handle`] already have
+/// those in hand. Note this is the *requested* bar height; under a
+/// native menu style, `MenuBar::present` installs the platform bar
+/// instead of painting here and reports a zero-height layout, so
+/// callers that lay out content below the bar must use what `present`
+/// actually returns, not this rect's height.
 fn menu_bar_rect(viewport_width: f32, chrome_line_height: f32) -> Rect {
     Rect::new(
         0.0,
@@ -1653,7 +1658,7 @@ impl QuadpadApp {
         let settings = Settings::default();
         Self {
             pad: Scratchpad::new(settings.keymap),
-            menu: AppMenu::new(WidgetId::new(menu::MENU_BAR_ID), vec![menu::file_menu()]),
+            menu: menu::app_menu(),
             menu_state: AppMenuState::default(),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -1706,7 +1711,7 @@ impl QuadpadApp {
         scratchpad.set_word_wrap(settings.word_wrap);
         Self {
             pad: scratchpad,
-            menu: AppMenu::new(WidgetId::new(menu::MENU_BAR_ID), vec![menu::file_menu()]),
+            menu: menu::app_menu(),
             menu_state: AppMenuState::default(),
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
@@ -2736,7 +2741,20 @@ impl AppLogic for QuadpadApp {
         // land *after* everything else or they'd paint over it (see
         // [`quadraui::AppMenu::render_dropdown`]'s own doc on this exact
         // hazard); it paints last, below.
-        let _ = self.menu.build_menu_bar().present(backend, bar_rect);
+        // `present` returns the layout it actually used, not `bar_rect`
+        // back unchanged: on a native menu style (the macOS default) it
+        // installs the platform menu bar and hands back a zero-height
+        // layout, since nothing is painted in the window for it (see
+        // quadraui's `native_layout`, `primitives/menu_bar.rs`). Using
+        // `bar_rect.height` here instead would leave an empty strip above
+        // the tab strip on macOS, so content is pushed down by whatever
+        // height `present` reports, not by the requested bar height.
+        let bar_height = self
+            .menu
+            .build_menu_bar()
+            .present(backend, bar_rect)
+            .bounds
+            .height;
         let mut notices: Vec<&str> = Vec::new();
         if let Some(notice) = self.pad.recovery_notice {
             notices.push(notice);
@@ -2750,7 +2768,7 @@ impl AppLogic for QuadpadApp {
         let cols = (viewport.width / backend.char_width().max(1.0))
             .floor()
             .max(1.0) as usize;
-        let mut y = bar_rect.y + bar_rect.height;
+        let mut y = bar_rect.y + bar_height;
         for (idx, notice) in notices.into_iter().enumerate() {
             let height = notice_row_count(notice, cols) as f32 * lh;
             paint_notice(

@@ -2,12 +2,20 @@
 //! label/shortcut table rather than a parallel one of its own, so a menu
 //! item and its key chord can never drift apart.
 
+use quadraui::compose::AppMenu;
 use quadraui::{ContextMenuItem, MenuDef, StyledText, WidgetId};
 
 use crate::command::Command;
 
 /// Id of the one [`quadraui::AppMenu`] quadpad shows.
 pub const MENU_BAR_ID: &str = "quadpad:menu-bar";
+
+/// The one [`AppMenu`] quadpad shows, built fresh. Every constructor
+/// that needs a menu bar calls this, rather than repeating the
+/// `AppMenu::new(...)` expression, so they can't drift apart.
+pub fn app_menu() -> AppMenu {
+    AppMenu::new(WidgetId::new(MENU_BAR_ID), vec![file_menu()])
+}
 
 /// The File menu's own commands, in the order the dropdown shows them —
 /// `None` is a separator. [`file_menu`] and [`command_for_item`] both
