@@ -2473,8 +2473,8 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.20.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e79bbcde395f8577c6ec74a2b72dbe65c423a45a#e79bbcde395f8577c6ec74a2b72dbe65c423a45a"
+version = "0.21.0"
+source = "git+https://github.com/JDonaghy/quadraui?rev=37e298f0678bd73db466404eeac4d24d3ab5818f#37e298f0678bd73db466404eeac4d24d3ab5818f"
 dependencies = [
  "arboard",
  "block2",
@@ -2510,15 +2510,15 @@ dependencies = [
 [[package]]
 name = "quadraui-edit"
 version = "0.1.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e79bbcde395f8577c6ec74a2b72dbe65c423a45a#e79bbcde395f8577c6ec74a2b72dbe65c423a45a"
+source = "git+https://github.com/JDonaghy/quadraui?rev=37e298f0678bd73db466404eeac4d24d3ab5818f#37e298f0678bd73db466404eeac4d24d3ab5818f"
 dependencies = [
  "quadraui-text",
 ]
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e79bbcde395f8577c6ec74a2b72dbe65c423a45a#e79bbcde395f8577c6ec74a2b72dbe65c423a45a"
+version = "0.1.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=37e298f0678bd73db466404eeac4d24d3ab5818f#37e298f0678bd73db466404eeac4d24d3ab5818f"
 dependencies = [
  "quadraui-edit",
  "quadraui-text",
@@ -2528,13 +2528,13 @@ dependencies = [
 
 [[package]]
 name = "quadraui-text"
-version = "0.1.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e79bbcde395f8577c6ec74a2b72dbe65c423a45a#e79bbcde395f8577c6ec74a2b72dbe65c423a45a"
+version = "0.1.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=37e298f0678bd73db466404eeac4d24d3ab5818f#37e298f0678bd73db466404eeac4d24d3ab5818f"
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e79bbcde395f8577c6ec74a2b72dbe65c423a45a#e79bbcde395f8577c6ec74a2b72dbe65c423a45a"
+version = "0.1.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=37e298f0678bd73db466404eeac4d24d3ab5818f#37e298f0678bd73db466404eeac4d24d3ab5818f"
 dependencies = [
  "fancy-regex",
  "quadraui-text",
