@@ -9,13 +9,14 @@ use std::time::Instant;
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::compose::TabDropInstruction;
 use quadraui::{
-    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, DROP_OVERLAY_ZONE_ID,
-    DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent, EditorHit, FR_PANEL_WIDTH,
-    FileDialogOptions, FindReplaceEvent, FindReplaceField, FindReplacePanel, FindReplaceToggle,
-    FrameTree, GroupLayout, Key, KeyBinding, Markdown, MessageDialogButton, MessageDialogOptions,
-    Modifiers, MouseButton, PointerKind, Reaction, Rect, ScreenLayout, StatusBarEvent,
-    StatusBarSegment, Surface, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout,
-    TabGroupState, TabGroupTab, TextDisplay, TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId,
+    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, AppMenu, AppMenuEvent, AppMenuState,
+    Backend, Color, DROP_OVERLAY_ZONE_ID, DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent,
+    EditorHit, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent, FindReplaceField,
+    FindReplacePanel, FindReplaceToggle, FrameTree, GroupLayout, Handled, Key, KeyBinding,
+    Markdown, MessageDialogButton, MessageDialogOptions, Modifiers, MouseButton, PointerKind,
+    Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabGroup,
+    TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout, TabGroupState, TabGroupTab, TextDisplay,
+    TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId, resolve_bar_height,
 };
 use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
@@ -24,6 +25,7 @@ use crate::command::Command;
 use crate::encoding::{DecodedText, Encoding, LineEndings};
 use crate::find;
 use crate::layout::{Pane, PaneId, PaneLayout};
+use crate::menu;
 use crate::persistence::{self, DebounceGate, Loaded, PendingTab, Store};
 use crate::settings::{self, KeymapSetting, LoadOutcome, Settings};
 
@@ -113,6 +115,20 @@ const PREVIEW_ID: &str = "quadpad:preview";
 /// A pane's own markdown preview widget id — see [`PREVIEW_ID`].
 fn pane_preview_id(pane: PaneId) -> WidgetId {
     WidgetId::new(format!("{PREVIEW_ID}:{}", pane.as_u64()))
+}
+
+/// The rect [`QuadpadApp::menu`]'s bar paints into and is routed
+/// against: the full window width, above everything else, one
+/// [`resolve_bar_height`] row tall — computed fresh from `backend`
+/// rather than cached, since both [`QuadpadApp::render`] and
+/// [`QuadpadApp::handle`] already have one in hand.
+fn menu_bar_rect(viewport_width: f32, chrome_line_height: f32) -> Rect {
+    Rect::new(
+        0.0,
+        0.0,
+        viewport_width,
+        resolve_bar_height(chrome_line_height),
+    )
 }
 
 /// Id of the Ctrl+Shift+V accelerator [`QuadpadApp::setup`] registers —
@@ -1569,6 +1585,17 @@ impl PaneFrame {
 /// relied on, now that nothing here implements `View` at all).
 pub struct QuadpadApp {
     pad: Scratchpad,
+    /// The File menu bar — driven with raw events through
+    /// [`AppMenu::handle_ui_event`] (see [`Self::handle`]) rather than
+    /// through the shared widget-contract routing engine, because that
+    /// engine only ever delivers a key press to the currently *focused*
+    /// widget ([`quadraui::runtime`]'s `route_widget_key`), and quadpad
+    /// keeps keyboard focus on the editor at all times — Alt+F needs to
+    /// reach the bar regardless of where focus sits, which only this
+    /// host-driven surface does.
+    menu: AppMenu,
+    /// [`Self::menu`]'s own interaction state (its typeahead buffer).
+    menu_state: AppMenuState,
     /// `None` for [`Self::new`] — no persistence at all, which is also
     /// what keeps every pre-existing black-box test free of filesystem
     /// side effects, since they all build a `QuadpadApp` this way.
@@ -1626,6 +1653,8 @@ impl QuadpadApp {
         let settings = Settings::default();
         Self {
             pad: Scratchpad::new(settings.keymap),
+            menu: AppMenu::new(WidgetId::new(menu::MENU_BAR_ID), vec![menu::file_menu()]),
+            menu_state: AppMenuState::default(),
             store: None,
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
@@ -1677,6 +1706,8 @@ impl QuadpadApp {
         scratchpad.set_word_wrap(settings.word_wrap);
         Self {
             pad: scratchpad,
+            menu: AppMenu::new(WidgetId::new(menu::MENU_BAR_ID), vec![menu::file_menu()]),
+            menu_state: AppMenuState::default(),
             store: Some(store),
             debounce: DebounceGate::new(persistence::SAVE_DEBOUNCE, persistence::SAVE_MAX_WAIT),
             find: FindState::new(),
@@ -2042,6 +2073,10 @@ impl QuadpadApp {
                 tab.line_endings.convert_to(next);
             }
             Command::ToggleKeymap => self.toggle_keymap(),
+            // Never asks, never discards (CLAUDE.md's "close versus
+            // quit"): `Self::handle`'s own flush-before-exit step below
+            // covers the save, same as a real window close does.
+            Command::Quit => return Reaction::Exit,
         }
         Reaction::Redraw
     }
@@ -2681,19 +2716,27 @@ impl AppLogic for QuadpadApp {
         }
     }
 
-    /// Paints, top to bottom: every active notice (one row each — the
-    /// recovery/settings notices, then the focused pane's active tab's
-    /// own external-change warning), the split groups themselves (see
-    /// [`Self::pane_frame`]'s own doc for why this app paints `TabGroup`
-    /// and each pane's body by hand rather than through a `View` tree),
-    /// and the status bar. The find/replace overlay, when
-    /// [`FindState::visible`], paints last, as its own [`ScreenLayout`]
-    /// on top — [`ScreenLayout::draw`] only ever paints the surfaces
-    /// it's given, never clearing the rest of the frame, so it can't
-    /// disturb anything underneath.
+    /// Paints, top to bottom: the File menu bar (above everything else,
+    /// on every backend — see [`Self::menu`]'s own doc), every active
+    /// notice (one row each — the recovery/settings notices, then the
+    /// focused pane's active tab's own external-change warning), the
+    /// split groups themselves (see [`Self::pane_frame`]'s own doc for
+    /// why this app paints `TabGroup` and each pane's body by hand
+    /// rather than through a `View` tree), and the status bar. The
+    /// find/replace overlay, when [`FindState::visible`], paints last,
+    /// as its own [`ScreenLayout`] on top — [`ScreenLayout::draw`] only
+    /// ever paints the surfaces it's given, never clearing the rest of
+    /// the frame, so it can't disturb anything underneath.
     fn render(&self, backend: &mut dyn Backend, _area: Self::AreaId) {
         let viewport = backend.viewport();
         let lh = backend.line_height();
+        let bar_rect = menu_bar_rect(viewport.width, backend.chrome_line_height());
+        // The bar strip only, here — its dropdown cascade can spatially
+        // overlap the tab strip/editor body painted below, so it has to
+        // land *after* everything else or they'd paint over it (see
+        // [`quadraui::AppMenu::render_dropdown`]'s own doc on this exact
+        // hazard); it paints last, below.
+        let _ = self.menu.build_menu_bar().present(backend, bar_rect);
         let mut notices: Vec<&str> = Vec::new();
         if let Some(notice) = self.pad.recovery_notice {
             notices.push(notice);
@@ -2707,7 +2750,7 @@ impl AppLogic for QuadpadApp {
         let cols = (viewport.width / backend.char_width().max(1.0))
             .floor()
             .max(1.0) as usize;
-        let mut y = 0.0;
+        let mut y = bar_rect.y + bar_rect.height;
         for (idx, notice) in notices.into_iter().enumerate() {
             let height = notice_row_count(notice, cols) as f32 * lh;
             paint_notice(
@@ -2798,19 +2841,23 @@ impl AppLogic for QuadpadApp {
         let status = self.pad.status_bar_descriptor();
         backend.draw_dyn(status_rect, &status, &());
 
-        if !self.find.visible {
-            return;
+        if self.find.visible {
+            let mut panel = self.find.panel.clone();
+            panel.group_bounds = self.find_group_bounds();
+            let rect = panel.anchored_rect(backend, panel.group_bounds);
+            self.find_rect.set(rect);
+            let mut layer = ScreenLayout::new();
+            layer.push(Surface::Widget {
+                rect,
+                widget: Box::new(panel),
+            });
+            layer.draw(backend);
         }
-        let mut panel = self.find.panel.clone();
-        panel.group_bounds = self.find_group_bounds();
-        let rect = panel.anchored_rect(backend, panel.group_bounds);
-        self.find_rect.set(rect);
-        let mut layer = ScreenLayout::new();
-        layer.push(Surface::Widget {
-            rect,
-            widget: Box::new(panel),
-        });
-        layer.draw(backend);
+
+        // Last of all, on top of everything above (the find/replace
+        // overlay included) — see the comment on this bar's own strip
+        // paint, near the top of this method, for why.
+        self.menu.render_dropdown(backend, bar_rect);
     }
 
     /// Registers the `TabGroup`, every pane's own editor (and, where
@@ -2883,89 +2930,110 @@ impl AppLogic for QuadpadApp {
             .store
             .as_ref()
             .map(|_| (self.pad.snapshot(), self.pad.layout.clone()));
-        let reaction = match event {
-            UiEvent::FindReplace(id, fr_event) if id == self.find.panel.id => {
-                self.handle_find_replace(fr_event, backend);
-                Reaction::Redraw
-            }
-            UiEvent::TabGroup(_, intent) => self.handle_tab_group_event(intent, backend),
-            UiEvent::Editor(id, editor_event) => {
-                self.handle_editor_event(id, editor_event, backend)
-            }
-            UiEvent::TextDisplay(id, TextDisplayEvent::Scrolled { new_offset }) => {
-                match self
-                    .pane_for_preview_id(id)
-                    .and_then(|pane| self.pad.layout.pane(pane).map(|p| p.tabs[p.active]))
-                {
-                    Some(tab_id) => {
-                        if let Some(tab) = self.pad.tab_by_id_mut(tab_id) {
-                            tab.preview_scroll = new_offset;
+        // The menu bar sees every event first, through the same
+        // host-driven surface its own doc on [`Self::menu`] explains —
+        // `Handled::Ignored` means the event isn't the bar's (closed and
+        // off its labels, or neither an Alt mnemonic nor a click/key
+        // reaching an open dropdown), so it falls through to the rest of
+        // this app's own dispatch unchanged.
+        let bar_rect = menu_bar_rect(backend.viewport().width, backend.chrome_line_height());
+        let menu_handled =
+            self.menu
+                .handle_ui_event(&mut self.menu_state, &event, backend, bar_rect);
+        let reaction = match menu_handled {
+            Handled::Event(AppMenuEvent::Activated(id)) => match menu::command_for_item(id) {
+                Some(command) => self.run(command, backend),
+                None => Reaction::Redraw,
+            },
+            // `AppMenuEvent` is `#[non_exhaustive]`; every variant this
+            // crate's own `quadraui` pin defines is `Activated` (above)
+            // or a view change, which never needs anything beyond a
+            // repaint.
+            Handled::Event(_) | Handled::Consumed => Reaction::Redraw,
+            Handled::Ignored => match event {
+                UiEvent::FindReplace(id, fr_event) if id == self.find.panel.id => {
+                    self.handle_find_replace(fr_event, backend);
+                    Reaction::Redraw
+                }
+                UiEvent::TabGroup(_, intent) => self.handle_tab_group_event(intent, backend),
+                UiEvent::Editor(id, editor_event) => {
+                    self.handle_editor_event(id, editor_event, backend)
+                }
+                UiEvent::TextDisplay(id, TextDisplayEvent::Scrolled { new_offset }) => {
+                    match self
+                        .pane_for_preview_id(id)
+                        .and_then(|pane| self.pad.layout.pane(pane).map(|p| p.tabs[p.active]))
+                    {
+                        Some(tab_id) => {
+                            if let Some(tab) = self.pad.tab_by_id_mut(tab_id) {
+                                tab.preview_scroll = new_offset;
+                            }
+                            Reaction::Redraw
                         }
+                        None => Reaction::Continue,
+                    }
+                }
+                UiEvent::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat: _,
+                } => match self.key_command(&key, modifiers, backend) {
+                    Some(reaction) => reaction,
+                    // No command claimed the chord, and nothing else
+                    // registered in `Self::frame_tree` claimed it either
+                    // (`TabGroup`/the status bar take no keys of their own;
+                    // `FindReplacePanel` would have arrived as its own
+                    // `UiEvent::FindReplace` above instead, ahead of ever
+                    // reaching here, while it's focused): the focused pane's
+                    // own editor gets it.
+                    None => {
+                        self.forward_key_to_editor(key, modifiers);
                         Reaction::Redraw
                     }
-                    None => Reaction::Continue,
-                }
-            }
-            UiEvent::KeyPressed {
-                key,
-                modifiers,
-                repeat: _,
-            } => match self.key_command(&key, modifiers, backend) {
-                Some(reaction) => reaction,
-                // No command claimed the chord, and nothing else
-                // registered in `Self::frame_tree` claimed it either
-                // (`TabGroup`/the status bar take no keys of their own;
-                // `FindReplacePanel` would have arrived as its own
-                // `UiEvent::FindReplace` above instead, ahead of ever
-                // reaching here, while it's focused): the focused pane's
-                // own editor gets it.
-                None => {
-                    self.forward_key_to_editor(key, modifiers);
+                },
+                UiEvent::CharTyped(c) => {
+                    self.forward_key_to_editor(Key::Char(c), Modifiers::default());
                     Reaction::Redraw
                 }
+                UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
+                    if id == WidgetId::new(STATUS_BAR_ID) =>
+                {
+                    if seg_id == WidgetId::new(KEYMAP_ACTION_ID) {
+                        self.run(Command::ToggleKeymap, backend)
+                    } else if seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) {
+                        self.run(Command::CycleLineEnding, backend)
+                    } else {
+                        Reaction::Redraw
+                    }
+                }
+                UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID => {
+                    // Ctrl+Shift+V (#16) — see `Self::setup`'s registration
+                    // for why this arrives as `Accelerator`, never a raw
+                    // `KeyPressed`.
+                    self.run(Command::ToggleMarkdownPreview, backend)
+                }
+                UiEvent::OpenRequested { files, .. } => {
+                    // `urls` is ignored — quadpad opens files, not links. A
+                    // second launch forwarding its own `argv` here is what
+                    // "activates it" instead of duplicating it: each
+                    // already-open path just activates its existing tab via
+                    // `open_path`.
+                    for path in files {
+                        self.open_path(path, backend);
+                    }
+                    Reaction::Redraw
+                }
+                UiEvent::WindowFocused(true) => {
+                    // The window regained focus: check every file-backed tab
+                    // against its own file now, rather than on some polling
+                    // cadence — see `Tab::check_external_change` for what
+                    // each tab does with what it finds.
+                    self.pad.check_external_changes();
+                    self.reload_settings();
+                    Reaction::Redraw
+                }
+                _ => Reaction::Continue,
             },
-            UiEvent::CharTyped(c) => {
-                self.forward_key_to_editor(Key::Char(c), Modifiers::default());
-                Reaction::Redraw
-            }
-            UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
-                if id == WidgetId::new(STATUS_BAR_ID) =>
-            {
-                if seg_id == WidgetId::new(KEYMAP_ACTION_ID) {
-                    self.run(Command::ToggleKeymap, backend)
-                } else if seg_id == WidgetId::new(LINE_ENDING_ACTION_ID) {
-                    self.run(Command::CycleLineEnding, backend)
-                } else {
-                    Reaction::Redraw
-                }
-            }
-            UiEvent::Accelerator(id, _) if id.as_str() == PREVIEW_ACCELERATOR_ID => {
-                // Ctrl+Shift+V (#16) — see `Self::setup`'s registration
-                // for why this arrives as `Accelerator`, never a raw
-                // `KeyPressed`.
-                self.run(Command::ToggleMarkdownPreview, backend)
-            }
-            UiEvent::OpenRequested { files, .. } => {
-                // `urls` is ignored — quadpad opens files, not links. A
-                // second launch forwarding its own `argv` here is what
-                // "activates it" instead of duplicating it: each
-                // already-open path just activates its existing tab via
-                // `open_path`.
-                for path in files {
-                    self.open_path(path, backend);
-                }
-                Reaction::Redraw
-            }
-            UiEvent::WindowFocused(true) => {
-                // The window regained focus: check every file-backed tab
-                // against its own file now, rather than on some polling
-                // cadence — see `Tab::check_external_change` for what
-                // each tab does with what it finds.
-                self.pad.check_external_changes();
-                self.reload_settings();
-                Reaction::Redraw
-            }
-            _ => Reaction::Continue,
         };
         if let Some(before) = before {
             // Only the document, cursor, scroll or tab set moving the

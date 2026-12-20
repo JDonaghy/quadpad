@@ -67,6 +67,11 @@ pub enum Command {
     CycleLineEnding,
     /// Switch between the VS Code and Vim keymaps.
     ToggleKeymap,
+    /// Exit the application. Menu-only: Notepad itself has no default
+    /// chord for it, and per CLAUDE.md's "close versus quit" rule this
+    /// never asks and never discards — [`crate::app::QuadpadApp::run`]
+    /// answers it with [`quadraui::Reaction::Exit`] directly.
+    Quit,
 }
 
 impl Command {
@@ -99,6 +104,7 @@ impl Command {
         Command::PrevTab,
         Command::CycleLineEnding,
         Command::ToggleKeymap,
+        Command::Quit,
     ];
 
     /// The command's display name, as a menu item shows it.
@@ -131,6 +137,7 @@ impl Command {
             Command::PrevTab => "Previous Tab",
             Command::CycleLineEnding => "Change Line Ending",
             Command::ToggleKeymap => "Toggle Vim Mode",
+            Command::Quit => "Exit",
         }
     }
 
@@ -171,7 +178,7 @@ impl Command {
             // not the platform's primary modifier.
             Command::NextTab => "Ctrl+Tab",
             Command::PrevTab => "Ctrl+Shift+Tab",
-            Command::CycleLineEnding | Command::ToggleKeymap => return None,
+            Command::CycleLineEnding | Command::ToggleKeymap | Command::Quit => return None,
         })
     }
 
@@ -197,7 +204,26 @@ impl Command {
     /// Whether this command is reachable only from a menu or the status
     /// bar, with no default chord.
     pub fn is_menu_only(self) -> bool {
-        matches!(self, Command::CycleLineEnding | Command::ToggleKeymap)
+        matches!(
+            self,
+            Command::CycleLineEnding | Command::ToggleKeymap | Command::Quit
+        )
+    }
+
+    /// The platform this build runs on, for a menu bar's own shortcut
+    /// hints — built from table data before any [`Backend`][quadraui::Backend]
+    /// is in scope to ask. Mirrors the `cfg!(target_os)` check
+    /// `quadraui`'s own menu-paint path keys its built-in accelerator
+    /// hints off internally (private to that crate, so duplicated here
+    /// rather than reused).
+    pub fn host_platform() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        }
     }
 
     /// The command a key press triggers ahead of the focused editor, or
