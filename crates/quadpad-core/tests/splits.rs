@@ -603,3 +603,64 @@ fn scrolling_the_wheel_in_a_pane_body_scrolls_only_that_panes_view_on_both_drive
         "GTK: pane 1's own view should still be at its top line, untouched by pane 0's scroll"
     );
 }
+
+/// Ctrl+\ ("Split Editor") shows the active tab's own buffer a second
+/// time in a new sibling pane, and an edit typed into either view shows
+/// up in the other immediately — both widgets alias one
+/// `quadraui_editor::Editor` session through
+/// `EditorWidget::from_shared_session`. Checks `FrameInventory::count`
+/// (not just `screen_has`) so a regression that only painted one pane's
+/// body twice over, rather than genuinely two separate panes each
+/// showing the shared text, would still be caught.
+fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes<
+    D: ConformanceDriver + DriverInput,
+>(
+    d: &mut D,
+) -> (bool, bool, usize) {
+    d.type_text("shared");
+    ConformanceDriver::ctrl_char(d, '\\');
+    let two_panes = pane_body(1).is_some();
+    let painted_twice_before = d.inventory().count("shared") == 2;
+
+    // Typed into whichever pane the split just focused — appends to the
+    // one document both panes' own views now point at.
+    d.type_text("!");
+
+    (
+        two_panes,
+        painted_twice_before,
+        d.inventory().count("shared!"),
+    )
+}
+
+#[test]
+fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes_on_both_drivers() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (two_panes, painted_twice_before, painted_twice_after) =
+        splitting_the_editor_shows_the_same_buffer_live_in_both_panes(&mut tui);
+    assert!(two_panes, "TUI: the split should create a second pane");
+    assert!(
+        painted_twice_before,
+        "TUI: both panes should paint the pre-split text once each:\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        painted_twice_after,
+        2,
+        "TUI: the edit typed after the split should show in both panes' own bodies:\n{}",
+        tui.screen()
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (two_panes, painted_twice_before, painted_twice_after) =
+        splitting_the_editor_shows_the_same_buffer_live_in_both_panes(&mut gtk);
+    assert!(two_panes, "GTK: the split should create a second pane");
+    assert!(
+        painted_twice_before,
+        "GTK: both panes should paint the pre-split text once each"
+    );
+    assert_eq!(
+        painted_twice_after, 2,
+        "GTK: the edit typed after the split should show in both panes' own bodies"
+    );
+}
