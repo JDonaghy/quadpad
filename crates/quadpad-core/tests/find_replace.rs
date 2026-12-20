@@ -298,11 +298,6 @@ fn replace_current_after_editing_the_document_does_not_corrupt_text<D: Conforman
 }
 
 #[test]
-#[ignore = "blocked on quadraui exposing a public EditorInput constructor for \
-            pointer events (Place/SelectWord/Scroll) for a non-View host — \
-            see the BLOCKED_ON_UPSTREAM request filed against JDonaghy/quadraui. \
-            TabGroup pane bodies can't yet feed a click into EditorWidget, so \
-            d.click_text_at(\"foo\", ...) below no longer moves the cursor."]
 fn replace_current_after_editing_the_document_does_not_corrupt_text_on_tui_and_gtk() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
     let (intact, no_qux) =
