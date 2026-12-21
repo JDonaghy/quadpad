@@ -190,6 +190,74 @@ fn clicking_edit_then_select_all_then_typing_replaces_everything_on_tui_and_gtk(
     assert!(has_x, "GTK: the typed replacement should be on screen");
 }
 
+/// Selecting the typed text with Select All, then Edit → Cut, removes it;
+/// Edit → Paste brings it straight back.
+fn clicking_edit_then_cut_then_paste_round_trips_the_selection<D: ConformanceDriver>(
+    d: &mut D,
+) -> (bool, bool, bool) {
+    d.type_text("hello");
+    let before = d.screen_has("hello");
+    d.click_text("Edit");
+    d.click_text("Select All");
+    d.click_text("Edit");
+    d.click_text("Cut");
+    let after_cut = d.screen_has("hello");
+    d.click_text("Edit");
+    d.click_text("Paste");
+    let after_paste = d.screen_has("hello");
+    (before, after_cut, after_paste)
+}
+
+#[test]
+fn clicking_edit_then_cut_then_paste_round_trips_the_selection_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (before, after_cut, after_paste) =
+        clicking_edit_then_cut_then_paste_round_trips_the_selection(&mut tui);
+    assert!(before, "TUI: 'hello' should be on screen before Cut");
+    assert!(!after_cut, "TUI: Cut should have removed 'hello'");
+    assert!(after_paste, "TUI: Paste should bring 'hello' back");
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (before, after_cut, after_paste) =
+        clicking_edit_then_cut_then_paste_round_trips_the_selection(&mut gtk);
+    assert!(before, "GTK: 'hello' should be on screen before Cut");
+    assert!(!after_cut, "GTK: Cut should have removed 'hello'");
+    assert!(after_paste, "GTK: Paste should bring 'hello' back");
+}
+
+/// Edit → Copy leaves the selection in place and puts it on the
+/// clipboard — proven by Paste right after inserting a second copy next
+/// to the first.
+fn clicking_edit_then_copy_then_paste_duplicates_the_selection<D: ConformanceDriver>(
+    d: &mut D,
+) -> bool {
+    d.type_text("hi");
+    d.click_text("Edit");
+    d.click_text("Select All");
+    d.click_text("Edit");
+    d.click_text("Copy");
+    d.press_named(NamedKey::End);
+    d.click_text("Edit");
+    d.click_text("Paste");
+    d.screen_has("hihi")
+}
+
+#[test]
+fn clicking_edit_then_copy_then_paste_duplicates_the_selection_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    assert!(
+        clicking_edit_then_copy_then_paste_duplicates_the_selection(&mut tui),
+        "TUI:\n{}",
+        tui.screen()
+    );
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    assert!(
+        clicking_edit_then_copy_then_paste_duplicates_the_selection(&mut gtk),
+        "GTK: Copy then Paste should leave two copies of the text"
+    );
+}
+
 /// Search → Find…, then typing a query, opens the same find bar Ctrl+F
 /// does — shown by the usual match-count text appearing once a query
 /// reaches it.
