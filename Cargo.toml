@@ -15,13 +15,13 @@ publish = false
 # every crate below. They are all published from the same upstream repo
 # and must move together: never bump one without the others, and never
 # move this rev except as its own deliberate commit (quadraui `develop`
-# tip, with EditorWidget::descriptor wrapping at the bounds it is given
-# instead of the last-reported viewport, for #42). The pin moves to
-# crates.io versions once quadraui reaches its MVP release.
-quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "c328a5f0717182481175e03667baec9451500bd5" }
-quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "c328a5f0717182481175e03667baec9451500bd5" }
-quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "c328a5f0717182481175e03667baec9451500bd5" }
-quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "c328a5f0717182481175e03667baec9451500bd5" }
-quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "c328a5f0717182481175e03667baec9451500bd5" }
+# tip, with EditorWidget::undo/redo/can_undo/can_redo/cut/copy/paste/
+# select_all/clipboard for #55). The pin moves to crates.io versions
+# once quadraui reaches its MVP release.
+quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "ed41a1f7543705dba1a5dbff1f9d90366cf8fb06" }
+quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "ed41a1f7543705dba1a5dbff1f9d90366cf8fb06" }
+quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "ed41a1f7543705dba1a5dbff1f9d90366cf8fb06" }
+quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "ed41a1f7543705dba1a5dbff1f9d90366cf8fb06" }
+quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "ed41a1f7543705dba1a5dbff1f9d90366cf8fb06" }
 
 quadpad-core = { path = "crates/quadpad-core" }

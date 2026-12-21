@@ -1777,58 +1777,59 @@ impl QuadpadApp {
     }
 
     /// Ctrl+Z/Ctrl+Y's own action, run here for the Edit menu's Undo/Redo
-    /// items (see [`menu::edit_menu`]): [`quadraui_editor::Document::undo`]/
-    /// [`redo`][quadraui_editor::Document::redo] already behave
+    /// items (see [`menu::edit_menu`]): [`quadraui::app::EditorWidget::undo`]/
+    /// [`redo`][quadraui::app::EditorWidget::redo] already behave
     /// identically under either keymap (`u`/`Ctrl-R` for vim, `Ctrl-Z`/
-    /// `Ctrl-Y` for VS Code both bottom out there — see
-    /// [`quadraui::app::EditorWidget::new_with_undo_kind`]'s own doc), so
-    /// a menu click calls the document straight through [`Tab::document_mut`]
-    /// rather than going through either keymap's own key grammar. Neither
-    /// call touches the view's selection, so [`Tab::clamp_pos`] puts the
-    /// cursor back in bounds afterward (it can land past the end of a
-    /// line, or past the last line, once the buffer the undo/redo just
-    /// restored is shorter than the one the cursor was last on) and
-    /// [`Tab::select_range`] both collapses it there and scrolls it back
-    /// into view, the same as typing Ctrl+Z/Ctrl+Y already does. A no-op
-    /// when there's nothing to undo/redo.
+    /// `Ctrl-Y` for VS Code both bottom out at the same document step), so
+    /// a menu click calls them directly rather than going through either
+    /// keymap's own key grammar — and unlike stepping
+    /// [`quadraui_editor::Document::undo`]/[`redo`][quadraui_editor::Document::redo]
+    /// straight, `EditorWidget`'s own methods already clamp the selection
+    /// back inside the restored text and scroll it into view, so no
+    /// further clamping is needed here. A no-op when there's nothing to
+    /// undo/redo.
     fn step_undo_history(&mut self, undo: bool) {
         let tab = self.pad.active_tab_mut();
-        let changed = match tab.document_mut() {
-            Some(mut doc) => {
-                if undo {
-                    doc.undo()
-                } else {
-                    doc.redo()
-                }
-            }
-            None => return,
+        let changed = if undo {
+            tab.editor.undo()
+        } else {
+            tab.editor.redo()
         };
         if !changed {
             return;
         }
-        let pos = tab.clamp_pos(tab.cursor());
-        let pos = Pos::new(pos.0, pos.1);
-        tab.select_range(pos, pos);
         tab.resync_line_endings();
     }
 
     /// Ctrl+A's own action, run here for the Edit menu's Select All item
-    /// (see [`menu::edit_menu`]): selects the whole buffer through
-    /// [`Tab::select_range`], the same position-based path a mouse drag
-    /// already places a selection through
-    /// ([`quadraui::app::EditorInput::place`]), rather than either
-    /// keymap's own grammar.
+    /// (see [`menu::edit_menu`]): [`quadraui::app::EditorWidget::select_all`],
+    /// rather than either keymap's own grammar (VS Code's `Ctrl+A`; vim
+    /// has none built in).
     fn select_all(&mut self) {
+        self.pad.active_tab_mut().editor.select_all();
+    }
+
+    /// Ctrl+X's own action, run here for the Edit menu's Cut item (see
+    /// [`menu::edit_menu`]): [`quadraui::app::EditorWidget::cut`], a
+    /// no-op without a selection. Deleting text can change the line
+    /// count, so [`Tab::resync_line_endings`] follows it the same way
+    /// [`Self::insert_text_at_cursor`]'s own edit does.
+    fn cut(&mut self) {
         let tab = self.pad.active_tab_mut();
-        let end = {
-            let Some(doc) = tab.document() else {
-                return;
-            };
-            let last_line = doc.line_count().saturating_sub(1);
-            let last_col = doc.line(last_line).map(|l| l.chars().count()).unwrap_or(0);
-            Pos::new(last_line, last_col)
-        };
-        tab.select_range(Pos::new(0, 0), end);
+        if tab.editor.cut() {
+            tab.resync_line_endings();
+        }
+    }
+
+    /// Ctrl+V's own action, run here for the Edit menu's Paste item (see
+    /// [`menu::edit_menu`]): [`quadraui::app::EditorWidget::paste`], a
+    /// no-op with nothing on the clipboard — see [`Self::cut`] for why
+    /// [`Tab::resync_line_endings`] follows a change.
+    fn paste(&mut self) {
+        let tab = self.pad.active_tab_mut();
+        if tab.editor.paste() {
+            tab.resync_line_endings();
+        }
     }
 
     /// Rebuilds [`Self::menu`]'s own menus from the active tab's current
@@ -1847,12 +1848,9 @@ impl QuadpadApp {
     /// the dropdown a click just opened.
     fn refresh_menu(&mut self) {
         let tab = self.pad.active_tab();
-        let (can_undo, can_redo) = tab
-            .document()
-            .map_or((false, false), |doc| (doc.can_undo(), doc.can_redo()));
         let state = menu::MenuState {
-            can_undo,
-            can_redo,
+            can_undo: tab.editor.can_undo(),
+            can_redo: tab.editor.can_redo(),
             has_selection: tab.has_selection(),
             word_wrap: self.pad.word_wrap,
             markdown_preview: tab.preview_visible,
@@ -2128,18 +2126,16 @@ impl QuadpadApp {
     /// markdown-preview accelerator, a status bar click or a menu item
     /// asked for it.
     ///
-    /// Cut, copy and paste reach the focused editor through its own
-    /// keymap when typed, and here return [`Reaction::Continue`] without
-    /// doing anything: [`quadraui::app::EditorWidget`] has no
-    /// keymap-neutral entry point for them yet, and a chord synthesized
-    /// on their behalf would mean something else in Vim mode. Undo, redo
-    /// and select-all need no such chord —
-    /// [`quadraui_editor::Document::undo`]/[`redo`][quadraui_editor::Document::redo]
-    /// and [`Tab::select_range`] are already keymap-neutral, so
-    /// [`Self::step_undo_history`]/[`Self::select_all`] call them
-    /// directly for both a menu click and (once one exists) a status bar
-    /// click, the same way [`Command::InsertDateTime`] already bypasses
-    /// the keymap for its own edit.
+    /// Undo, redo, cut, copy, paste and select-all all call
+    /// [`quadraui::app::EditorWidget`]'s own keymap-neutral
+    /// `undo`/`redo`/`cut`/`copy`/`paste`/`select_all` through
+    /// [`Self::step_undo_history`]/[`Self::cut`]/[`Self::paste`]/
+    /// [`Self::select_all`] (copy is the one short enough to inline
+    /// here), rather than synthesizing a key: a chord typed on their
+    /// behalf would mean something else under the Vim keymap, and
+    /// `EditorWidget`'s own methods act the same way under either one —
+    /// the same reason [`Command::InsertDateTime`] bypasses the keymap
+    /// for its own edit.
     pub fn run(&mut self, command: Command, backend: &mut dyn Backend) -> Reaction {
         match command {
             Command::New => self.pad.open_tab(),
@@ -2156,7 +2152,11 @@ impl QuadpadApp {
             Command::Undo => self.step_undo_history(true),
             Command::Redo => self.step_undo_history(false),
             Command::SelectAll => self.select_all(),
-            Command::Cut | Command::Copy | Command::Paste => return Reaction::Continue,
+            Command::Cut => self.cut(),
+            Command::Copy => {
+                self.pad.active_tab_mut().editor.copy();
+            }
+            Command::Paste => self.paste(),
             Command::Find => return self.open_find(false, backend),
             Command::Replace => return self.open_find(true, backend),
             Command::FindNext => return self.find_next(true, backend),
