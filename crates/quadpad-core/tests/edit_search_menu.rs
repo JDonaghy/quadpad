@@ -7,16 +7,28 @@
 //! `GtkDriver`. Locates things with `click_text`/`type_text`, never a
 //! literal `click(x, y)`.
 
+use std::rc::Rc;
+
 use quadpad_core::QuadpadApp;
 use quadraui::NamedKey;
+use quadraui::app::install_os_clipboard;
 use quadraui::gtk::testing::GtkDriver;
-use quadraui::testing::ConformanceDriver;
+use quadraui::testing::{ConformanceDriver, NullClipboard};
 use quadraui::tui::testing::TuiDriver;
 
 const COLS: u16 = 60;
 const ROWS: u16 = 16;
 const GTK_WIDTH: i32 = 600;
 const GTK_HEIGHT: i32 = 300;
+
+/// Points this test thread's `EditorWidget` OS clipboard leg at
+/// [`NullClipboard`], so Cut/Copy/Paste round-trip through the widget's
+/// own in-process entry. Without it every test thread shares the real
+/// desktop clipboard, and tests running in parallel overwrite each
+/// other's copied text between a Cut and its Paste.
+fn isolate_clipboard() {
+    install_os_clipboard(Rc::new(NullClipboard));
+}
 
 /// Clicking "Edit" opens its dropdown, showing every item's label and
 /// its keybinding straight from [`quadpad_core::Command`]'s own table.
@@ -190,6 +202,7 @@ fn clicking_edit_then_cut_without_a_selection_does_nothing<D: ConformanceDriver>
 
 #[test]
 fn clicking_edit_then_cut_without_a_selection_does_nothing_on_tui_and_gtk() {
+    isolate_clipboard();
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
     assert!(
         clicking_edit_then_cut_without_a_selection_does_nothing(&mut tui),
@@ -252,6 +265,7 @@ fn clicking_edit_then_cut_then_paste_round_trips_the_selection<D: ConformanceDri
 
 #[test]
 fn clicking_edit_then_cut_then_paste_round_trips_the_selection_on_tui_and_gtk() {
+    isolate_clipboard();
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
     let (before, after_cut, after_paste) =
         clicking_edit_then_cut_then_paste_round_trips_the_selection(&mut tui);
@@ -286,6 +300,7 @@ fn clicking_edit_then_copy_then_paste_duplicates_the_selection<D: ConformanceDri
 
 #[test]
 fn clicking_edit_then_copy_then_paste_duplicates_the_selection_on_tui_and_gtk() {
+    isolate_clipboard();
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
     assert!(
         clicking_edit_then_copy_then_paste_duplicates_the_selection(&mut tui),
