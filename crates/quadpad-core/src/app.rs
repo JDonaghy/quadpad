@@ -246,20 +246,24 @@ struct Tab {
     /// the disk copy) and by the next focus check that finds the file
     /// unchanged again.
     conflict: bool,
-    /// This tab's text as of the last time it was known to match the
-    /// real file at [`Self::path`] — set on open ([`Self::from_opened`]),
-    /// restore ([`Self::from_restored`] — the persisted snapshot itself,
-    /// for an unmodified tab, since that snapshot *is* the last known
-    /// disk text; see that function's doc for the modified case, which
-    /// has no such baseline), save ([`Self::mark_saved`]) and reload
-    /// ([`Self::check_external_change`]). `None` for a plain scratchpad,
-    /// a restored tab that was modified when the app last closed, or
-    /// whenever the file can't currently be read.
+    /// This tab's text as of the last point it was known clean — the
+    /// real file at [`Self::path`] for a file-backed tab, or just its own
+    /// starting text for a plain scratchpad with none — set on new
+    /// ([`Self::new`]), open ([`Self::from_opened`]), restore
+    /// ([`Self::from_restored`] — the persisted snapshot itself, for an
+    /// unmodified tab, since that snapshot *is* the last known disk text;
+    /// see that function's doc for the modified case, which has no such
+    /// baseline), save ([`Self::mark_saved`]) and reload
+    /// ([`Self::check_external_change`]). `None` only for a restored tab
+    /// that was modified when the app last closed, where
+    /// [`Self::restored_dirty`] carries the same fact instead.
     /// [`Self::check_external_change`] compares this against a fresh
     /// read to tell "the file changed since quadpad last looked" from
     /// "this tab merely has unsaved edits", which a straight
     /// buffer-vs-disk comparison can't: a modified buffer always differs
-    /// from disk, changed or not.
+    /// from disk, changed or not. [`Self::is_modified`] also compares
+    /// this against the live buffer, as a check the undo tree alone can
+    /// lag behind.
     known_disk_text: Option<String>,
     /// The document's own undo-tree position (see
     /// [`quadraui_editor::Document::undo_tree_current_id`]) as of the
@@ -348,7 +352,7 @@ impl Tab {
             path: None,
             missing: false,
             conflict: false,
-            known_disk_text: None,
+            known_disk_text: Some(String::new()),
             saved_node_id: None,
             restored_dirty: false,
             preview_visible: false,
@@ -617,12 +621,25 @@ impl Tab {
     /// "since this tab opened", not "since it was last saved".
     /// [`Self::restored_dirty`] overrides this when there's no tree yet
     /// to compare at all.
+    ///
+    /// A live text compare against [`Self::known_disk_text`] backs this
+    /// up: the tree only gains a node once a VS Code typing burst or a
+    /// vim Insert/Replace session's own group commits, which can lag
+    /// several keystrokes behind the text already on screen, so a check
+    /// run mid-burst would otherwise answer "clean" for a buffer that
+    /// plainly isn't. This can only ever turn a `false` the tree
+    /// comparison alone would give into `true` — [`Self::known_disk_text`]
+    /// is kept exactly in step with [`Self::saved_node_id`] everywhere
+    /// both are set, so the two already agree once the group closes.
     fn is_modified(&self) -> bool {
         if self.restored_dirty {
             return true;
         }
         let current = self.document().and_then(|doc| doc.undo_tree_current_id());
-        current.unwrap_or(0) != self.saved_node_id.unwrap_or(0)
+        if current.unwrap_or(0) != self.saved_node_id.unwrap_or(0) {
+            return true;
+        }
+        self.known_disk_text.as_deref() != Some(self.editor.text().as_str())
     }
 
     /// The active document behind this tab's single view, if the session
