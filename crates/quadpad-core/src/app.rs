@@ -18,7 +18,7 @@ use quadraui::{
     TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout, TabGroupState, TabGroupTab, TextDisplay,
     TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId, resolve_bar_height,
 };
-use quadraui_editor::{Keymap, UndoKind, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{EditorHost, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Edit, Pos, Selection, Selections};
 
 use crate::command::Command;
@@ -342,6 +342,13 @@ fn new_editor(text: &str, keymap: KeymapSetting) -> EditorWidget {
     EditorWidget::new_with_undo_kind(EDITOR_ID, text, make_keymap(keymap), UndoKind::Tree)
 }
 
+/// The host [`Tab::document_mut`] closes a typing burst through. Closing
+/// one only ends a document undo group, which needs nothing from a host,
+/// so every [`EditorHost`] method keeps its default.
+struct BurstHost;
+
+impl EditorHost for BurstHost {}
+
 impl Tab {
     fn new(id: u64, keymap: KeymapSetting) -> Self {
         Self {
@@ -658,8 +665,18 @@ impl Tab {
     /// [`Self::document`], mutable — for a find/replace edit
     /// [`EditorWidget`] has no method of its own for, the same seam
     /// [`EditorWidget::session_mut`]'s own doc points a host at.
+    ///
+    /// Closes the view's open VS Code typing burst first
+    /// ([`quadraui_editor::Editor::close_undo_burst`]): the burst holds a
+    /// document undo group open across keys, so without this an edit made
+    /// here would nest inside it and undo together with the typing before
+    /// it, instead of as its own step.
     fn document_mut(&mut self) -> Option<std::cell::RefMut<'_, quadraui_editor::Document>> {
         let view_id = self.editor.view_id();
+        let _ = self
+            .editor
+            .session_mut()
+            .close_undo_burst(&mut BurstHost, view_id);
         let doc_id = self.editor.session().view(view_id)?.document();
         std::cell::RefMut::filter_map(self.editor.session_mut(), |session| {
             session.document_mut(doc_id)

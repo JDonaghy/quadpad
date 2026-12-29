@@ -31,15 +31,17 @@ const GTK_HEIGHT: i32 = 300;
 const TIMESTAMP_LEN: usize = 19;
 
 /// F5 inserts a timestamp right after the cursor, moving it `TIMESTAMP_LEN`
-/// columns forward in one step; Ctrl+Z undoes the whole thing at once.
-fn f5_inserts_one_timestamp<D: ConformanceDriver>(d: &mut D) -> (bool, bool, bool) {
-    d.type_text("x");
-    let before = d.screen_has("Ln 1, Col 2");
+/// columns forward in one step; Ctrl+Z undoes the whole thing at once,
+/// and only it — the text typed just before F5 is its own undo step.
+fn f5_inserts_one_timestamp<D: ConformanceDriver>(d: &mut D) -> (bool, bool, bool, bool) {
+    d.type_text("qzq");
+    let before = d.screen_has("Ln 1, Col 4");
     d.press_named(NamedKey::F(5));
-    let after_insert = d.screen_has(&format!("Ln 1, Col {}", 2 + TIMESTAMP_LEN));
+    let after_insert = d.screen_has(&format!("Ln 1, Col {}", 4 + TIMESTAMP_LEN));
     d.ctrl_char('z');
-    let after_undo = d.screen_has("Ln 1, Col 2");
-    (before, after_insert, after_undo)
+    let after_undo = d.screen_has("Ln 1, Col 4");
+    let typing_kept = d.screen_has("qzq");
+    (before, after_insert, after_undo, typing_kept)
 }
 
 #[test]
@@ -47,8 +49,8 @@ fn f5_inserts_a_timestamp_as_one_undo_step_on_tui_and_gtk() {
     let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
     let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
 
-    let (before, after_insert, after_undo) = f5_inserts_one_timestamp(&mut tui);
-    assert!(before, "TUI: typing 'x' should land at 'Ln 1, Col 2'");
+    let (before, after_insert, after_undo, typing_kept) = f5_inserts_one_timestamp(&mut tui);
+    assert!(before, "TUI: typing 'qzq' should land at 'Ln 1, Col 4'");
     assert!(
         after_insert,
         "TUI: F5 should insert a 19-char timestamp right after the cursor"
@@ -57,9 +59,13 @@ fn f5_inserts_a_timestamp_as_one_undo_step_on_tui_and_gtk() {
         after_undo,
         "TUI: one Ctrl+Z should undo the whole timestamp, not part of it"
     );
+    assert!(
+        typing_kept,
+        "TUI: undoing the timestamp should keep the text typed before F5"
+    );
 
-    let (before, after_insert, after_undo) = f5_inserts_one_timestamp(&mut gtk);
-    assert!(before, "GTK: typing 'x' should land at 'Ln 1, Col 2'");
+    let (before, after_insert, after_undo, typing_kept) = f5_inserts_one_timestamp(&mut gtk);
+    assert!(before, "GTK: typing 'qzq' should land at 'Ln 1, Col 4'");
     assert!(
         after_insert,
         "GTK: F5 should insert a 19-char timestamp right after the cursor"
@@ -67,5 +73,9 @@ fn f5_inserts_a_timestamp_as_one_undo_step_on_tui_and_gtk() {
     assert!(
         after_undo,
         "GTK: one Ctrl+Z should undo the whole timestamp, not part of it"
+    );
+    assert!(
+        typing_kept,
+        "GTK: undoing the timestamp should keep the text typed before F5"
     );
 }
