@@ -131,6 +131,48 @@ fn clicking_edit_then_undo_then_redo_on_tui_and_gtk() {
     assert!(after_redo, "GTK: Redo should bring 'hello' back");
 }
 
+/// Edit → Undo/Redo works while a Vim Insert session is still open
+/// (issue #58, finishing #55): no `<Esc>` is sent before the menu
+/// click, yet the typed text still comes and goes, rather than the
+/// click silently no-opping against a document that refuses to step
+/// its history mid-session.
+fn clicking_edit_then_undo_then_redo_during_vim_insert_session<D: ConformanceDriver>(
+    d: &mut D,
+) -> (bool, bool) {
+    d.click_text("Settings");
+    d.click_text("Vim Mode");
+    d.type_text("i");
+    d.type_text("hello");
+    d.click_text("Edit");
+    d.click_text("Undo");
+    let after_undo = d.screen_has("hello");
+    d.click_text("Edit");
+    d.click_text("Redo");
+    let after_redo = d.screen_has("hello");
+    (after_undo, after_redo)
+}
+
+#[test]
+fn clicking_edit_then_undo_then_redo_during_vim_insert_session_on_tui_and_gtk() {
+    let mut tui = TuiDriver::new(QuadpadApp::new(), COLS, ROWS);
+    let (has_hello_after_undo, has_hello_after_redo) =
+        clicking_edit_then_undo_then_redo_during_vim_insert_session(&mut tui);
+    assert!(
+        !has_hello_after_undo,
+        "TUI: Undo should remove 'hello' from an open Insert session"
+    );
+    assert!(has_hello_after_redo, "TUI: Redo should bring 'hello' back");
+
+    let mut gtk = GtkDriver::new(QuadpadApp::new(), GTK_WIDTH, GTK_HEIGHT);
+    let (has_hello_after_undo, has_hello_after_redo) =
+        clicking_edit_then_undo_then_redo_during_vim_insert_session(&mut gtk);
+    assert!(
+        !has_hello_after_undo,
+        "GTK: Undo should remove 'hello' from an open Insert session"
+    );
+    assert!(has_hello_after_redo, "GTK: Redo should bring 'hello' back");
+}
+
 /// Edit → Cut, with no selection, does nothing — the item is disabled
 /// rather than hidden, and clicking a disabled item never fires (the
 /// dropdown stays open, over the same text a real activation would have
