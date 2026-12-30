@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg version="1.1" width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="quadpad-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#4E6FF2;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#8A4FE0;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square background -->
+  <rect width="128" height="128" rx="26" ry="26" fill="url(#quadpad-bg)" />
+
+  <!-- A page, folded at the top-right corner, standing in for a notepad -->
+  <path
+     d="M 34,22 H 80 L 94,36 V 106 H 34 Z"
+     fill="#FFFFFF"
+     fill-opacity="0.95" />
+  <path
+     d="M 80,22 V 36 H 94 Z"
+     fill="#D8DEFC" />
+
+  <!-- Lines of text on the page -->
+  <rect x="44" y="52" width="40" height="6" rx="3" fill="#6C63C9" />
+  <rect x="44" y="66" width="40" height="6" rx="3" fill="#6C63C9" />
+  <rect x="44" y="80" width="26" height="6" rx="3" fill="#6C63C9" />
+</svg>

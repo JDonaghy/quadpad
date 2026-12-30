@@ -8,6 +8,14 @@
 const APP_ID: &str = "io.github.jdonaghy.quadpad";
 
 fn main() -> std::process::ExitCode {
+    // Handled before anything GTK-related: a bug report can run this with
+    // no display at all, and the answer must name the exact quadraui
+    // revision the binary was built against (`quadpad_core::version_line`).
+    if std::env::args_os().skip(1).any(|a| a == "--version") {
+        println!("{}", quadpad_core::version_line());
+        return std::process::ExitCode::SUCCESS;
+    }
+
     // `quadpad-core` stays backend-neutral, so it can't resolve its own
     // data directory — this binary already depends on a concrete
     // backend feature (`gtk`), so it does it here and hands the result
