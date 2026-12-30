@@ -24,14 +24,15 @@
 //!
 //! `quadpad_core` never sets `FileDialogOptions::initial_dir`, so the
 //! in-canvas Save As picker falls back to the process's own current
-//! directory (see `quadraui`'s `FilePicker::from_dialog_options` doc).
-//! Every fixture file here therefore lives under a [`tempfile::TempDir`]
-//! created *inside* that directory (`tempdir_in`, still auto-removed on
-//! drop) rather than the system temp location a plain
-//! `tempfile::tempdir()` would resolve to, so the picker's walk actually
-//! finds it.
+//! directory (see `quadraui`'s `FilePicker::from_dialog_options` doc),
+//! walked recursively up to 5 levels deep. That directory is one value
+//! shared by every test thread in this binary, so each test below
+//! points it at its own private [`IsolatedCwd`] rather than a
+//! subdirectory of a shared one — see `tests/open_save.rs`'s own doc for
+//! why.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use quadpad_core::{QuadpadApp, TAB_GROUP_ID};
 use quadraui::primitive::painted_sub_center;
@@ -67,15 +68,53 @@ fn tab_close_center(idx: usize) -> Option<(f32, f32)> {
 const COLS: u16 = 120;
 const ROWS: u16 = 20;
 
-/// A fresh, uniquely named temp directory inside the process's current
-/// directory — see this module's doc for why it has to be there rather
-/// than the system temp location.
-fn cwd_tempdir() -> tempfile::TempDir {
-    let cwd = std::env::current_dir().expect("current dir");
-    tempfile::Builder::new()
-        .prefix("quadpad_test_")
-        .tempdir_in(&cwd)
-        .expect("temp dir under cwd")
+/// Serializes every test in this binary that points the process's
+/// current directory at its own [`IsolatedCwd`] — mirrors
+/// `tests/open_save.rs`'s own `cwd_lock`'s doc on why that has to be
+/// serialized at all (the in-canvas picker's root is one value shared by
+/// every test thread).
+fn cwd_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// A fixture directory the in-canvas file picker can walk, with the
+/// process's current directory pointed at it for as long as this guard
+/// lives — mirrors `tests/open_save.rs`'s own `IsolatedCwd`'s doc on why
+/// a private, system-temp-rooted directory (never a subdirectory of a
+/// shared one) is what actually stops one test's picker from
+/// fuzzy-matching another test's fixture.
+struct IsolatedCwd {
+    dir: tempfile::TempDir,
+    previous: std::path::PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IsolatedCwd {
+    fn new() -> Self {
+        let _lock = cwd_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let previous = std::env::current_dir().expect("current dir");
+        let dir = tempfile::tempdir().expect("fixture dir");
+        std::env::set_current_dir(dir.path()).expect("chdir into fixture dir");
+        Self {
+            dir,
+            previous,
+            _lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for IsolatedCwd {
+    /// Restores the process's previous current directory before the
+    /// field drops below release [`cwd_lock`], so no other test can
+    /// start browsing while this one's cwd is still being put back.
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
 }
 
 /// `path`, written as the forward-slash relative path from the
@@ -192,7 +231,7 @@ fn dont_save_closes_the_tab_and_the_text_is_gone_after_a_restart() {
 /// with no further dialog.
 #[test]
 fn save_writes_the_file_and_closes_the_tab() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue11_save_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "original").expect("write fixture");
@@ -227,7 +266,7 @@ fn save_writes_the_file_and_closes_the_tab() {
 /// as Save on an already-named one.
 #[test]
 fn save_on_an_unnamed_scratchpad_opens_save_as() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue11_saveas_target.txt";
     let rel = rel_to_cwd(&dir.path().join(filename));
 
@@ -354,7 +393,7 @@ fn dont_save_on_the_only_tab_resets_it_and_the_text_is_gone_after_a_restart() {
 /// text.
 #[test]
 fn save_on_the_only_tab_writes_the_file_and_resets_the_tab() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue11_save_only_tab_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "original").expect("write fixture");

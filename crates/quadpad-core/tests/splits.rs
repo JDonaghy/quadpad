@@ -27,6 +27,7 @@
 //! against both.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use quadpad_core::{QuadpadApp, TAB_GROUP_ID};
 use quadraui::gtk::testing::GtkDriver;
@@ -687,17 +688,53 @@ fn splitting_the_editor_shows_the_same_buffer_live_in_both_panes_on_both_drivers
     );
 }
 
-/// A fresh, uniquely named temp directory inside the process's own
-/// current directory, so `quadraui`'s in-canvas file-picker walk (which
-/// resolves against the process's cwd, never a configured
-/// `initial_dir`) can actually find a fixture written under it — the
-/// same requirement `tests/open_save.rs`'s own `cwd_tempdir` documents.
-fn cwd_tempdir() -> tempfile::TempDir {
-    let cwd = std::env::current_dir().expect("current dir");
-    tempfile::Builder::new()
-        .prefix("quadpad_test_")
-        .tempdir_in(&cwd)
-        .expect("temp dir under cwd")
+/// Serializes every test in this binary that points the process's
+/// current directory at its own [`IsolatedCwd`] — mirrors
+/// `tests/open_save.rs`'s own `cwd_lock`'s doc on why that has to be
+/// serialized at all (the in-canvas picker's root is one value shared by
+/// every test thread).
+fn cwd_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// A fixture directory the in-canvas file picker can walk, with the
+/// process's current directory pointed at it for as long as this guard
+/// lives — mirrors `tests/open_save.rs`'s own `IsolatedCwd`'s doc on why
+/// a private, system-temp-rooted directory (never a subdirectory of a
+/// shared one) is what actually stops one test's picker from
+/// fuzzy-matching another test's fixture.
+struct IsolatedCwd {
+    dir: tempfile::TempDir,
+    previous: std::path::PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IsolatedCwd {
+    fn new() -> Self {
+        let _lock = cwd_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let previous = std::env::current_dir().expect("current dir");
+        let dir = tempfile::tempdir().expect("fixture dir");
+        std::env::set_current_dir(dir.path()).expect("chdir into fixture dir");
+        Self {
+            dir,
+            previous,
+            _lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for IsolatedCwd {
+    /// Restores the process's previous current directory before the
+    /// field drops below release [`cwd_lock`], so no other test can
+    /// start browsing while this one's cwd is still being put back.
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
 }
 
 /// The scripted dialog events for typing `text` into the in-canvas file
@@ -729,7 +766,7 @@ fn dialog_type_and_enter(text: &str) -> Vec<UiEvent> {
 /// in-canvas picker, which only `TuiDriver` can script.
 #[test]
 fn saving_one_split_view_clears_the_modified_marker_on_the_other_view_too() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "shared.txt";
     std::fs::write(dir.path().join(filename), "original").expect("write fixture");
 
