@@ -12,14 +12,19 @@
 //!
 //! `quadpad_core` never sets `FileDialogOptions::initial_dir`, so the
 //! in-canvas picker falls back to the process's own current directory
-//! (see `quadraui`'s `FilePicker::from_dialog_options` doc). Every
-//! fixture file here therefore lives under a [`tempfile::TempDir`]
-//! created *inside* that directory (`tempdir_in`, still auto-removed on
-//! drop — never a fixed path) rather than the system temp location a
-//! plain `tempfile::tempdir()` would resolve to, so the picker's walk
-//! actually finds it.
+//! (see `quadraui`'s `FilePicker::from_dialog_options` doc), walked
+//! recursively up to 5 levels deep. That directory is one value shared
+//! by every test thread in this binary, so each test below points it at
+//! its own private [`IsolatedCwd`] rather than a subdirectory of a
+//! shared one: two tests' fixtures living under a common ancestor would
+//! let one test's picker fuzzy-match and open a *different* test's
+//! file — a typed query and some other file's name can both be valid
+//! subsequence matches of each other's relative path, and which one
+//! scores higher depends on the random temp-dir name prepended to each,
+//! which no test controls.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use quadpad_core::QuadpadApp;
 use quadraui::testing::{ConformanceDriver, DriverInput};
@@ -29,21 +34,55 @@ use quadraui::{Key, Modifiers, NamedKey, UiEvent};
 const COLS: u16 = 120;
 const ROWS: u16 = 20;
 
-/// A fresh, uniquely named temp directory inside the process's current
-/// directory — see this module's doc for why it has to be there rather
-/// than the system temp location.
-///
-/// Named with a non-dot prefix deliberately: [`tempfile::Builder`]'s own
-/// default prefix is `.tmp`, and `quadraui`'s file-picker walk skips
-/// every dot-prefixed (hidden) entry by default — a plain
-/// `tempdir_in(&cwd)` would be invisible to the very picker these tests
-/// drive.
-fn cwd_tempdir() -> tempfile::TempDir {
-    let cwd = std::env::current_dir().expect("current dir");
-    tempfile::Builder::new()
-        .prefix("quadpad_test_")
-        .tempdir_in(&cwd)
-        .expect("temp dir under cwd")
+/// Serializes every test in this binary that points the process's
+/// current directory at its own [`IsolatedCwd`] — the picker's root is
+/// one value shared by every test thread, so two tests' windows of
+/// having it pointed somewhere must never overlap, or whichever test's
+/// `set_current_dir` lands second silently redirects the other's walk.
+fn cwd_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// A fixture directory the in-canvas file picker can walk, with the
+/// process's current directory pointed at it for as long as this guard
+/// lives — restored, and [`cwd_lock`] released, on drop. Lives under the
+/// system temp location ([`tempfile::tempdir`]), never nested inside the
+/// crate's own working directory, so it shares no ancestor with any
+/// other test's fixture directory: the picker's recursive walk from this
+/// root can only ever reach this one test's own files, no matter what
+/// else is running in parallel.
+struct IsolatedCwd {
+    dir: tempfile::TempDir,
+    previous: std::path::PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IsolatedCwd {
+    fn new() -> Self {
+        let _lock = cwd_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let previous = std::env::current_dir().expect("current dir");
+        let dir = tempfile::tempdir().expect("fixture dir");
+        std::env::set_current_dir(dir.path()).expect("chdir into fixture dir");
+        Self {
+            dir,
+            previous,
+            _lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for IsolatedCwd {
+    /// Restores the process's previous current directory before the
+    /// field drops below release [`cwd_lock`], so no other test can
+    /// start browsing while this one's cwd is still being put back.
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
 }
 
 /// `path`, written as the forward-slash relative path from the
@@ -100,7 +139,7 @@ fn ctrl_shift_char<D: DriverInput>(d: &mut D, c: char) {
 /// not the usual "Untitled".
 #[test]
 fn ctrl_o_opens_a_file_showing_its_text_and_name() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_open_target.txt";
     std::fs::write(dir.path().join(filename), "hello from disk").expect("write fixture");
 
@@ -125,7 +164,7 @@ fn ctrl_o_opens_a_file_showing_its_text_and_name() {
 /// back in the app.
 #[test]
 fn editing_saving_and_reopening_shows_the_edit() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_edit_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "original").expect("write fixture");
@@ -159,7 +198,7 @@ fn editing_saving_and_reopening_shows_the_edit() {
 /// `encode`, which puts each tracked ending back.
 #[test]
 fn saving_a_crlf_file_keeps_crlf() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_crlf_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, b"line one\r\nline two\r\n").expect("write fixture");
@@ -195,7 +234,7 @@ fn saving_a_crlf_file_keeps_crlf() {
 #[test]
 fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
     let data_dir = tempfile::tempdir().expect("persistence data dir");
-    let file_dir = cwd_tempdir();
+    let file_dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_restart_target.txt";
     let path = file_dir.path().join(filename);
     std::fs::write(&path, "original content").expect("write fixture");
@@ -239,7 +278,7 @@ fn restart_restores_an_unsaved_edit_on_a_file_backed_tab() {
 #[test]
 fn restart_restores_the_modified_marker_so_ctrl_w_still_prompts() {
     let data_dir = tempfile::tempdir().expect("persistence data dir");
-    let file_dir = cwd_tempdir();
+    let file_dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_restart_modified_target.txt";
     let path = file_dir.path().join(filename);
     std::fs::write(&path, "original content").expect("write fixture");
@@ -282,7 +321,7 @@ fn restart_restores_the_modified_marker_so_ctrl_w_still_prompts() {
 /// refused content never opens a tab.
 #[test]
 fn opening_a_binary_file_does_not_open_a_tab() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_binary_target.bin";
     std::fs::write(dir.path().join(filename), b"abc\0def").expect("write fixture");
 
@@ -308,7 +347,7 @@ fn opening_a_binary_file_does_not_open_a_tab() {
 #[test]
 fn a_file_deleted_between_launches_shows_as_a_missing_tab_with_its_text_intact() {
     let data_dir = tempfile::tempdir().expect("persistence data dir");
-    let file_dir = cwd_tempdir();
+    let file_dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_missing_target.txt";
     let path = file_dir.path().join(filename);
     std::fs::write(&path, "will disappear").expect("write fixture");
@@ -341,7 +380,7 @@ fn a_file_deleted_between_launches_shows_as_a_missing_tab_with_its_text_intact()
 /// above.
 #[test]
 fn window_focus_reloads_an_unmodified_tab_whose_file_changed_on_disk() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue10_reload_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "original content").expect("write fixture");
@@ -375,7 +414,7 @@ fn window_focus_reloads_an_unmodified_tab_whose_file_changed_on_disk() {
 /// it — issue #10's second acceptance criterion.
 #[test]
 fn window_focus_warns_but_does_not_overwrite_a_modified_tab_whose_file_changed_on_disk() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue10_conflict_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "original content").expect("write fixture");
@@ -416,7 +455,7 @@ fn window_focus_warns_but_does_not_overwrite_a_modified_tab_whose_file_changed_o
 /// issue #10's third acceptance criterion.
 #[test]
 fn window_focus_marks_a_tab_missing_once_its_file_is_deleted() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue10_delete_target.txt";
     let path = dir.path().join(filename);
     std::fs::write(&path, "will disappear").expect("write fixture");
@@ -444,7 +483,7 @@ fn window_focus_marks_a_tab_missing_once_its_file_is_deleted() {
 /// renames its tab to match.
 #[test]
 fn ctrl_shift_s_saves_a_new_scratchpad_under_a_chosen_name() {
-    let dir = cwd_tempdir();
+    let dir = IsolatedCwd::new();
     let filename = "quadpad_issue8_saveas_target.txt";
     let rel = rel_to_cwd(&dir.path().join(filename));
 
