@@ -18,8 +18,9 @@ use quadraui::{
     TabGroupEvent, TabGroupPane, TabGroupPrimitiveLayout, TabGroupState, TabGroupTab, TextDisplay,
     TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId, resolve_bar_height,
 };
+use quadraui_editor::keymap::{KeymapCommand, VIM_KEYMAP_NAME};
 use quadraui_editor::{EditorHost, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
-use quadraui_text::{Edit, Pos, Selection, Selections};
+use quadraui_text::{Edit, Effect, Pos, Selection, Selections};
 
 use crate::command::Command;
 use crate::encoding::{DecodedText, Encoding, LineEndings};
@@ -1783,17 +1784,73 @@ impl QuadpadApp {
         }
     }
 
-    /// The status bar's keymap segment was clicked: switches to the other
-    /// keymap and writes it to the settings file (when there is one),
-    /// keeping the rest of the settings as they are. Rewriting the file
-    /// replaces a malformed one, so the notice about it is cleared too.
-    fn toggle_keymap(&mut self) {
-        self.settings.keymap = self.settings.keymap.toggled();
-        self.pad.set_keymap(self.settings.keymap);
+    /// Switches every tab to `keymap` and writes it to the settings file
+    /// (when there is one), keeping the rest of the settings as they
+    /// are. Rewriting the file replaces a malformed one, so the notice
+    /// about it is cleared too. Every route that changes the active
+    /// keymap lands here: the status bar's keymap segment
+    /// ([`Self::toggle_keymap`]), the Settings menu's Vim Mode item
+    /// (`Command::ToggleKeymap`), and a `keymap.toggle`/`keymap.set`
+    /// [`Effect::HostCommand`] reaching the host from the active tab's
+    /// own ex command line (quadraui#3580's shared command ids, surfaced
+    /// by the `:set keymap=<name>`/`:set keymap!` ex forms — see
+    /// [`Self::apply_keymap_effects`]).
+    fn set_keymap(&mut self, keymap: KeymapSetting) {
+        self.settings.keymap = keymap;
+        self.pad.set_keymap(keymap);
         if let Some(dir) = &self.data_dir
             && settings::save(dir, &self.settings).is_ok()
         {
             self.pad.settings_notice = None;
+        }
+    }
+
+    /// The status bar's keymap segment was clicked: switches to the
+    /// other keymap — see [`Self::set_keymap`].
+    fn toggle_keymap(&mut self) {
+        self.set_keymap(self.settings.keymap.toggled());
+    }
+
+    /// Runs every `keymap.toggle`/`keymap.set` [`Effect::HostCommand`]
+    /// in `effects` the same way [`Self::toggle_keymap`] does — every
+    /// open tab switches and the choice is written to the settings
+    /// file. Reached after [`quadraui::app::EditorWidget::update`] on
+    /// the active tab, so typing `:set keymap=vim`, `:set keymap!` or
+    /// `:set keymap?` into that tab's own ex command line (reachable
+    /// once its keymap is Vim) reaches the same switch the status bar
+    /// and the Settings menu use — quadraui#3580's D-039 decision, which
+    /// every quadraui app wiring `KeymapCommand` follows. A bare `:set
+    /// keymap?` query ([`KeymapCommand::Query`]) switches nothing:
+    /// [`KeymapCommand::target`] returns `None` for it, and this crate
+    /// has nowhere to show the `keymap=<name>` report it would otherwise
+    /// ask for (quadpad's status bar already shows the active keymap at
+    /// all times). A name neither `vim` nor quadpad's own default
+    /// (`vscode`) — an app-specific third keymap this crate doesn't ship
+    /// — switches nothing either.
+    fn apply_keymap_effects(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            let Effect::HostCommand(name, args) = effect else {
+                continue;
+            };
+            self.apply_keymap_command(name, args);
+        }
+    }
+
+    /// Parses `name`/`args` as a [`KeymapCommand`] and, if it names a
+    /// keymap switch, runs it — shared by [`Self::apply_keymap_effects`]
+    /// and the keymap-driven commands
+    /// [`quadraui::app::EditorWidget::take_host_commands`] drains (a
+    /// user mapping's `:`-prefixed rhs running the same ex form through
+    /// a replayed key rather than a submitted command line).
+    fn apply_keymap_command(&mut self, name: &str, args: &[String]) {
+        let Some(cmd) = KeymapCommand::from_command(name, args) else {
+            return;
+        };
+        let current = self.pad.active_tab().editor.keymap_name();
+        match cmd.target(current, "vscode") {
+            Some(VIM_KEYMAP_NAME) => self.set_keymap(KeymapSetting::Vim),
+            Some("vscode") => self.set_keymap(KeymapSetting::Vscode),
+            _ => {}
         }
     }
 
@@ -2710,8 +2767,13 @@ impl QuadpadApp {
             return Reaction::Redraw;
         };
         let tab = self.pad.active_tab_mut();
-        tab.editor.update(input);
+        let effects = tab.editor.update(input);
+        let host_commands = tab.editor.take_host_commands();
         tab.resync_line_endings();
+        self.apply_keymap_effects(&effects);
+        for (name, args) in host_commands {
+            self.apply_keymap_command(&name, &args);
+        }
         Reaction::Redraw
     }
 
@@ -2744,11 +2806,21 @@ impl QuadpadApp {
     /// left unclaimed: the same translation
     /// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
     /// applies for a `View`-hosted editor, done by hand here since
-    /// nothing in this app is `View`-hosted.
+    /// nothing in this app is `View`-hosted. A `:set keymap=`/
+    /// `keymap.toggle`/`keymap.set` effect this key's own ex command
+    /// line submitted — or a user mapping's `:`-prefixed rhs ran — is
+    /// routed on to [`Self::apply_keymap_effects`]/
+    /// [`Self::apply_keymap_command`], the one case a key reaching the
+    /// editor can still change something outside it.
     fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers) {
         let tab = self.pad.active_tab_mut();
-        tab.editor.update(EditorInput::key(key, modifiers));
+        let effects = tab.editor.update(EditorInput::key(key, modifiers));
+        let host_commands = tab.editor.take_host_commands();
         tab.resync_line_endings();
+        self.apply_keymap_effects(&effects);
+        for (name, args) in host_commands {
+            self.apply_keymap_command(&name, &args);
+        }
     }
 }
 
