@@ -1,0 +1,5 @@
+# Pins the toolchain so a new Rust stable cannot turn CI red with no code
+# change (CI sets RUSTFLAGS="-D warnings"). Bumping it is a deliberate commit.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]

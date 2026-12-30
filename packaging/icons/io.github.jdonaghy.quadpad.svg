@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>quadpad</title>
+  <!-- pad: page edge below, then the sheet -->
+  <path d="M88 224a60 60 0 0 1 60-60h680a60 60 0 0 1 60 60v696a60 60 0 0 1-60 60H148a60 60 0 0 1-60-60z" fill="#2457b8"/>
+  <path d="M88 224a60 60 0 0 1 60-60h680a60 60 0 0 1 60 60v648a60 60 0 0 1-60 60H148a60 60 0 0 1-60-60z" fill="#dce9fe"/>
+  <!-- binding strip -->
+  <path d="M88 224a60 60 0 0 1 60-60h680a60 60 0 0 1 60 60v196H88z" fill="#4a8cf0"/>
+  <!-- binding rings -->
+  <path d="M184 96v136M296 96v136" stroke="#2457b8" stroke-width="52" stroke-linecap="round" fill="none"/>
+  <!-- ruled lines -->
+  <path d="M208 608h560M208 722h560M208 836h332" stroke="#4a8cf0" stroke-width="54" stroke-linecap="round" fill="none"/>
+  <!-- QP badge, glyphs drawn as strokes so no font is needed -->
+  <ellipse cx="629" cy="321" rx="307" ry="205" fill="#ffffff"/>
+  <ellipse cx="629" cy="321" rx="285" ry="183" fill="#0f2a5e"/>
+  <circle cx="535" cy="317" r="75" fill="none" stroke="#ffffff" stroke-width="49"/>
+  <path d="M572 354L622 404" stroke="#ffffff" stroke-width="53" fill="none"/>
+  <path d="M699 416V242h44a53 53 0 0 1 0 106h-44" stroke="#ffffff" stroke-width="49" fill="none"/>
+</svg>

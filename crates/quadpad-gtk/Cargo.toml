@@ -1,0 +1,37 @@
+[package]
+name = "quadpad-gtk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "quadpad: GTK4 window (Linux)"
+
+[[bin]]
+name = "quadpad"
+path = "src/main.rs"
+
+[dependencies]
+quadraui = { workspace = true, features = ["gtk"] }
+quadpad-core = { workspace = true }
+
+# `cargo deb -p quadpad-gtk` packages this binary for Linux (#59). Asset
+# source paths are relative to *this* Cargo.toml's directory, not the
+# workspace root — verified against cargo-deb 3.x, which has no
+# workspace-root-relative mode.
+[package.metadata.deb]
+name = "quadpad"
+maintainer = "John Donaghy"
+copyright = "2026, John Donaghy"
+extended-description = "quadpad is a Notepad-style text editor built on quadraui, with multiple tabs, split editor groups, and a side-by-side Markdown preview."
+# Every runtime lib GTK4 itself needs (pango, cairo, glib, gdk-pixbuf,
+# graphene, ...) comes in transitively through `libgtk-4-1`'s own
+# `Depends:` — apt resolves the rest with nothing installed by hand.
+depends = "libgtk-4-1 (>= 4.10), libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0"
+section = "editors"
+priority = "optional"
+assets = [
+  ["target/release/quadpad", "usr/bin/quadpad", "755"],
+  ["../../packaging/io.github.jdonaghy.quadpad.desktop", "usr/share/applications/io.github.jdonaghy.quadpad.desktop", "644"],
+  ["../../packaging/icons/io.github.jdonaghy.quadpad.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jdonaghy.quadpad.svg", "644"],
+]
