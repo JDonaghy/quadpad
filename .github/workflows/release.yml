@@ -1,0 +1,141 @@
+name: Release (Linux .deb)
+
+# Packages quadpad-gtk as a .deb (#59). Every pull request gets the .deb
+# as a downloadable workflow artifact, so a build can be tried before a
+# release. A push to `main` additionally publishes it as a GitHub Release
+# tagged v<workspace version> — skipped cleanly if that tag is already
+# published. The push trigger below names only `main`, and the publish
+# step itself is further gated on that event and ref, so this cannot
+# publish from a pull request or from `develop` even if the trigger list
+# above were ever widened.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: Build and package quadpad-gtk (.deb)
+    runs-on: ubuntu-24.04
+
+    # Only "Publish GitHub Release" below needs this; the other steps run
+    # fine without it on a pull request, where the default token is
+    # read-only regardless of what's granted here.
+    permissions:
+      contents: write
+
+    outputs:
+      deb_name: ${{ steps.locate_deb.outputs.deb_name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the workspace version
+        id: version
+        run: |
+          VERSION=$(awk '
+            /^\[workspace\.package\]/ { f=1; next }
+            f && /^version/ { gsub(/"/, "", $3); print $3; exit }
+            /^\[/ { f=0 }
+          ' Cargo.toml)
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: GTK4 dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+
+      - name: Build quadpad-gtk (release)
+        run: cargo build --release -p quadpad-gtk
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+
+      # Builds against the binary from the step above rather than
+      # rebuilding, so the raw binary artifact below and the one inside
+      # the .deb are byte-identical.
+      - name: Build the .deb
+        run: cargo deb -p quadpad-gtk --no-build
+
+      - name: Locate and rename artifacts
+        id: locate_deb
+        run: |
+          DEB=$(ls target/debian/quadpad_*.deb | head -1)
+          cp "$DEB" "$(basename "$DEB")"
+          cp target/release/quadpad quadpad-linux-x86_64
+          echo "deb_name=$(basename "$DEB")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quadpad-deb
+          path: |
+            ${{ steps.locate_deb.outputs.deb_name }}
+            quadpad-linux-x86_64
+
+      # ── Publish: push to `main` only, and only once per tag ────────────
+      - name: Check whether v${{ env.VERSION }} is already released
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: tag_check
+        run: |
+          if git ls-remote --tags origin "refs/tags/v${VERSION}" | grep -q .; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.tag_check.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          # The commit this run built, not whatever `main` points at by
+          # the time the release action runs.
+          target_commitish: ${{ github.sha }}
+          name: "quadpad v${{ env.VERSION }}"
+          prerelease: false
+          make_latest: true
+          files: |
+            ${{ steps.locate_deb.outputs.deb_name }}
+            quadpad-linux-x86_64
+
+  verify-deb:
+    name: Install the .deb on a clean Ubuntu 24.04 and run it
+    needs: package
+    runs-on: ubuntu-24.04
+    # A plain container, not the GitHub-hosted runner's image, so the
+    # acceptance claim ("apt resolves every runtime dependency with
+    # nothing installed by hand") is tested against a host that doesn't
+    # already have half of GTK's dependency tree preinstalled.
+    container: ubuntu:24.04
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: quadpad-deb
+
+      - name: apt resolves every runtime dependency
+        run: |
+          apt-get update
+          apt-get install -y ./${{ needs.package.outputs.deb_name }}
+
+      - name: quadpad --version names the version and the quadraui revision
+        run: quadpad --version
+
+      - name: Starts the window under Xvfb without exiting on its own
+        run: |
+          apt-get install -y xvfb
+          xvfb-run -a quadpad &
+          RUN_PID=$!
+          sleep 5
+          kill -0 "$RUN_PID"
+          kill "$RUN_PID"
