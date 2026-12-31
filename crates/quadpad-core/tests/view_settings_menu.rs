@@ -202,3 +202,60 @@ fn vim_mode_persists_across_relaunch_on_tui_and_gtk() {
         "GTK",
     );
 }
+
+/// View → Line Numbers records the choice in the settings file.
+fn clicking_view_then_line_numbers_writes_settings<D: ConformanceDriver + DriverInput>(
+    make: impl Fn(QuadpadApp) -> D,
+    dir: &Path,
+    label: &str,
+) {
+    {
+        let mut d = make(QuadpadApp::with_persistence(dir));
+        d.click_text("View");
+        d.click_text("Line Numbers");
+    }
+    let settings = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    assert!(
+        settings.contains("\"line_numbers\": false"),
+        "{label}: got {settings}"
+    );
+}
+
+#[test]
+fn clicking_view_then_line_numbers_writes_settings_on_tui_and_gtk() {
+    let dir = tempfile::tempdir().unwrap();
+    clicking_view_then_line_numbers_writes_settings(
+        |app| TuiDriver::new(app, COLS, ROWS),
+        dir.path(),
+        "TUI",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    clicking_view_then_line_numbers_writes_settings(
+        |app| GtkDriver::new(app, GTK_WIDTH, GTK_HEIGHT),
+        dir.path(),
+        "GTK",
+    );
+}
+
+/// Hiding the gutter applies to open tabs, new tabs and the next launch.
+/// Read from the TUI screen's rows, where the left edge is exact.
+#[test]
+fn hiding_line_numbers_moves_the_text_to_the_left_edge() {
+    let starts = |tui: &TuiDriver<QuadpadApp>, text: &str| {
+        tui.screen().lines().any(|line| line.starts_with(text))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut tui = TuiDriver::new(QuadpadApp::with_persistence(dir.path()), COLS, ROWS);
+        tui.type_text("alpha");
+        assert!(starts(&tui, "1 alpha"), "{}", tui.screen());
+        tui.click_text("View");
+        tui.click_text("Line Numbers");
+        assert!(starts(&tui, "alpha"), "{}", tui.screen());
+        tui.ctrl_char('n');
+        tui.type_text("beta");
+        assert!(starts(&tui, "beta"), "a new tab: {}", tui.screen());
+    }
+    let tui = TuiDriver::new(QuadpadApp::with_persistence(dir.path()), COLS, ROWS);
+    assert!(starts(&tui, "beta"), "after a restart: {}", tui.screen());
+}

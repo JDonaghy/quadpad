@@ -935,6 +935,9 @@ struct Scratchpad {
     /// edge — new tabs start with it, and [`Self::set_word_wrap`]
     /// switches every open tab.
     word_wrap: bool,
+    /// Whether every tab's editor shows line numbers, kept the same way
+    /// by [`Self::set_line_numbers`].
+    line_numbers: bool,
 }
 
 impl Scratchpad {
@@ -951,6 +954,7 @@ impl Scratchpad {
             settings_notice: None,
             ex_message: None,
             word_wrap: false,
+            line_numbers: true,
         }
     }
 
@@ -995,6 +999,7 @@ impl Scratchpad {
             settings_notice: None,
             ex_message: None,
             word_wrap: false,
+            line_numbers: true,
         }
     }
 
@@ -1020,10 +1025,20 @@ impl Scratchpad {
         }
     }
 
+    /// Shows or hides line numbers in every open tab, and in every tab
+    /// opened after this.
+    fn set_line_numbers(&mut self, line_numbers: bool) {
+        self.line_numbers = line_numbers;
+        for tab in &mut self.tabs {
+            tab.editor.set_line_numbers(line_numbers);
+        }
+    }
+
     /// Adds `tab` to [`Self::tabs`] with the current word-wrap setting
     /// applied; placing it in [`Self::layout`] is the caller's job.
     fn push_tab(&mut self, mut tab: Tab) {
         tab.set_wrap(self.word_wrap);
+        tab.editor.set_line_numbers(self.line_numbers);
         self.tabs.push(tab);
     }
 
@@ -1839,6 +1854,7 @@ impl QuadpadApp {
         let mut scratchpad = Scratchpad::from_restored(store.load(), settings.keymap);
         scratchpad.settings_notice = notice;
         scratchpad.set_word_wrap(settings.word_wrap);
+        scratchpad.set_line_numbers(settings.line_numbers);
         Self {
             pad: scratchpad,
             menu: menu::app_menu(menu::MenuState::default()),
@@ -2082,6 +2098,18 @@ impl QuadpadApp {
         }
     }
 
+    /// View > Line Numbers: flips the gutter for every tab and writes the
+    /// choice to the settings file (when there is one).
+    fn toggle_line_numbers(&mut self) {
+        self.settings.line_numbers = !self.settings.line_numbers;
+        self.pad.set_line_numbers(self.settings.line_numbers);
+        if let Some(dir) = &self.data_dir
+            && settings::save(dir, &self.settings).is_ok()
+        {
+            self.pad.settings_notice = None;
+        }
+    }
+
     /// Ctrl+Z/Ctrl+Y's own action, run here for the Edit menu's Undo/Redo
     /// items (see [`menu::edit_menu`]): [`quadraui::app::EditorWidget::undo`]/
     /// [`redo`][quadraui::app::EditorWidget::redo] already behave
@@ -2159,6 +2187,7 @@ impl QuadpadApp {
             can_redo: tab.editor.can_redo(),
             has_selection: tab.has_selection(),
             word_wrap: self.pad.word_wrap,
+            line_numbers: self.pad.line_numbers,
             markdown_preview: tab.preview_visible,
             vim_mode: self.settings.keymap == KeymapSetting::Vim,
         };
@@ -2184,6 +2213,7 @@ impl QuadpadApp {
                 if settings.word_wrap != self.pad.word_wrap {
                     self.pad.set_word_wrap(settings.word_wrap);
                 }
+                self.pad.set_line_numbers(settings.line_numbers);
                 self.pad.settings_notice = None;
                 self.settings = settings;
             }
@@ -2481,6 +2511,7 @@ impl QuadpadApp {
                 self.pad.active_tab_mut().insert_text_at_cursor(&text);
             }
             Command::ToggleWordWrap => self.toggle_word_wrap(),
+            Command::ToggleLineNumbers => self.toggle_line_numbers(),
             Command::ZoomIn => {
                 self.zoom_steps += 1;
                 self.apply_zoom(backend);

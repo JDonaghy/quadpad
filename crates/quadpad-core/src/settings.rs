@@ -56,6 +56,8 @@ pub struct Settings {
     pub keymap: KeymapSetting,
     /// Whether long lines wrap at the window edge.
     pub word_wrap: bool,
+    /// Whether every editor shows line numbers.
+    pub line_numbers: bool,
     /// Text zoom, in percent of the default size.
     pub zoom: u32,
     /// The editor font's family name; `None` uses the backend's default
@@ -69,6 +71,7 @@ impl Default for Settings {
             format_version: FORMAT_VERSION,
             keymap: KeymapSetting::default(),
             word_wrap: false,
+            line_numbers: true,
             zoom: 100,
             font: None,
         }
@@ -134,6 +137,7 @@ mod tests {
         let settings = Settings {
             keymap: KeymapSetting::Vim,
             word_wrap: true,
+            line_numbers: false,
             zoom: 150,
             font: Some("Fira Code".to_string()),
             ..Settings::default()
