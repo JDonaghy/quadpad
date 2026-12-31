@@ -20,6 +20,7 @@ use quadraui::{
 };
 use quadraui_editor::keymap::{KeymapCommand, VIM_KEYMAP_NAME};
 use quadraui_editor::{EditorHost, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
+use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos, Selection, Selections};
 
 use crate::command::Command;
@@ -76,6 +77,11 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
+
+/// The largest buffer, in bytes, that gets syntax highlighting. The
+/// first parse runs while the file opens, so past this size plain text
+/// that opens at once is the better trade.
+const MAX_HIGHLIGHTED_BYTES: usize = 1024 * 1024;
 
 /// The file a `:` command's argument names: a leading `~/` is the home
 /// directory, and a relative path is resolved by [`absolute_path`].
@@ -391,7 +397,7 @@ impl Tab {
     /// is, right now, exactly what's on disk.
     fn from_opened(id: u64, path: PathBuf, decoded: DecodedText, keymap: KeymapSetting) -> Self {
         let editor = new_editor(&decoded.text, keymap);
-        Self {
+        let mut tab = Self {
             id,
             editor,
             encoding: decoded.encoding,
@@ -404,7 +410,9 @@ impl Tab {
             restored_dirty: false,
             preview_visible: false,
             preview_scroll: 0,
-        }
+        };
+        tab.sync_language();
+        tab
     }
 
     /// Rebuilds a tab from what [`persistence::Store::load`] restored:
@@ -451,6 +459,7 @@ impl Tab {
             preview_visible: false,
             preview_scroll: 0,
         };
+        tab.sync_language();
         let (line, col) = tab.clamp_pos(restored.cursor);
         let (scroll_top, scroll_left) = tab.clamp_pos(restored.scroll);
         let view_id = tab.editor.view_id();
@@ -787,6 +796,31 @@ impl Tab {
         })
     }
 
+    /// Highlights the buffer as the language its file name says, or not at
+    /// all for a scratchpad, an unknown extension or a buffer over
+    /// [`MAX_HIGHLIGHTED_BYTES`]. Does nothing when that is already so,
+    /// so a plain save never parses again. The document belongs to every
+    /// [`Self::duplicate_view`] of it, so the others follow.
+    fn sync_language(&mut self) {
+        let language = self
+            .path
+            .as_deref()
+            .and_then(|path| SyntaxLanguage::from_path(&path.to_string_lossy()))
+            .filter(|_| self.editor.text().len() <= MAX_HIGHLIGHTED_BYTES);
+        let Some(mut doc) = self.document_mut() else {
+            return;
+        };
+        if doc.syntax().map(Syntax::language) == language {
+            return;
+        }
+        match language {
+            Some(language) => doc.attach_syntax(Syntax::new_for_language(language)),
+            None => {
+                doc.detach_syntax();
+            }
+        }
+    }
+
     /// vim's report after a write: `"notes.txt" 12L, 340B written`, for
     /// `path` or else this tab's own file. `None` with neither.
     fn written_message(&self, path: Option<&std::path::Path>) -> Option<String> {
@@ -816,6 +850,7 @@ impl Tab {
     /// still pointing at a stale path or dirty marker.
     fn mark_saved(&mut self, path: PathBuf) {
         self.path = Some(path);
+        self.sync_language();
         self.missing = false;
         self.conflict = false;
         self.restored_dirty = false;
@@ -4246,5 +4281,38 @@ mod tests {
             "the resolved path should name the exact fixture the relative \
              argument pointed at"
         );
+    }
+
+    fn language(tab: &Tab) -> Option<SyntaxLanguage> {
+        tab.document()?.syntax().map(Syntax::language)
+    }
+
+    #[test]
+    fn a_tab_is_highlighted_as_its_file_name_says() {
+        assert_eq!(
+            language(&opened(1, "/w/a.rs", "fn f() {}")),
+            Some(SyntaxLanguage::Rust)
+        );
+        assert_eq!(
+            language(&opened(1, "/w/A.JSON", "{}")),
+            Some(SyntaxLanguage::Json)
+        );
+        assert_eq!(language(&opened(1, "/w/notes.txt", "plain")), None);
+        assert_eq!(language(&Tab::new(1, KeymapSetting::Vscode)), None);
+    }
+
+    #[test]
+    fn saving_under_a_new_name_changes_the_language() {
+        let mut tab = Tab::new(1, KeymapSetting::Vscode);
+        tab.mark_saved(PathBuf::from("/w/a.py"));
+        assert_eq!(language(&tab), Some(SyntaxLanguage::Python));
+        tab.mark_saved(PathBuf::from("/w/a.txt"));
+        assert_eq!(language(&tab), None);
+    }
+
+    #[test]
+    fn a_huge_file_opens_as_plain_text() {
+        let text = "x\n".repeat(MAX_HIGHLIGHTED_BYTES / 2 + 1);
+        assert_eq!(language(&opened(1, "/w/a.rs", &text)), None);
     }
 }
