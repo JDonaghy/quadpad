@@ -6,8 +6,8 @@
 //! and Enter is that widget's existing
 //! `quadraui_editor::ex::BuiltinSet::GOTO_LINE` behaviour, not anything
 //! `quadpad_core` implements itself. This test exercises the wiring —
-//! opening the prompt, showing it in the status bar
-//! (`Scratchpad::status_bar_node`), and the resulting cursor move — not
+//! opening the prompt, showing it over the status bar
+//! (`Scratchpad::command_line_descriptor`), and the resulting cursor move — not
 //! the underlying ex-command engine.
 //!
 //! Written once, generic over `quadraui::testing::ConformanceDriver`
@@ -48,11 +48,11 @@ fn goto_line_moves_the_cursor<D: ConformanceDriver>(d: &mut D) -> (bool, bool, b
     five_lines(d);
     let normal_status_before = d.screen_has("Ln 6, Col 1");
     ctrl_g(d);
-    let prompt_shown = d.screen_has(" : ");
+    let prompt_shown = d.screen_has(":");
     d.type_text("2");
     d.press_named(NamedKey::Enter);
     let moved = d.screen_has("Ln 2, Col 1");
-    let prompt_gone = !d.screen_has(" : 2 ");
+    let prompt_gone = !d.screen_has(":2");
     (normal_status_before, prompt_shown, moved, prompt_gone)
 }
 
@@ -82,7 +82,7 @@ fn escape_cancels_without_moving<D: ConformanceDriver>(d: &mut D) -> (bool, bool
     d.type_text("2");
     d.press_named(NamedKey::Escape);
     let still_on_six = d.screen_has("Ln 6, Col 1");
-    let prompt_gone = !d.screen_has(" : 2 ");
+    let prompt_gone = !d.screen_has(":2");
     (still_on_six, prompt_gone)
 }
 

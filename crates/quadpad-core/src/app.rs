@@ -10,8 +10,8 @@ use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::compose::TabDropInstruction;
 use quadraui::{
     Accelerator, AcceleratorId, AcceleratorScope, AppLogic, AppMenu, AppMenuEvent, AppMenuState,
-    Backend, Color, DROP_OVERLAY_ZONE_ID, DialogSeverity, DrawsPrimitives, DropEdge, EditorEvent,
-    EditorHit, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent, FindReplaceField,
+    Backend, Color, CommandLine, DROP_OVERLAY_ZONE_ID, DialogSeverity, DrawsPrimitives, DropEdge,
+    EditorEvent, EditorHit, FR_PANEL_WIDTH, FileDialogOptions, FindReplaceEvent, FindReplaceField,
     FindReplacePanel, FindReplaceToggle, FrameTree, GroupLayout, Handled, Key, KeyBinding,
     Markdown, MessageDialogButton, MessageDialogOptions, Modifiers, MouseButton, PointerKind,
     Reaction, Rect, ScreenLayout, StatusBarEvent, StatusBarSegment, Surface, TabGroup,
@@ -24,6 +24,7 @@ use quadraui_text::{Edit, Effect, Pos, Selection, Selections};
 
 use crate::command::Command;
 use crate::encoding::{DecodedText, Encoding, LineEndings};
+use crate::ex::ExCommand;
 use crate::find;
 use crate::layout::{Pane, PaneId, PaneLayout};
 use crate::menu;
@@ -76,6 +77,16 @@ fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
+/// The file a `:` command's argument names: a leading `~/` is the home
+/// directory, and a relative path is resolved by [`absolute_path`].
+fn typed_path(typed: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (typed.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => absolute_path(PathBuf::from(typed)),
+    }
+}
+
 /// Prefix for a pane's own editor widget id — [`pane_editor_id`] appends
 /// the pane's own stable key, since every open pane shows its active
 /// tab's editor at once now (not just one tab, window-wide, the way a
@@ -102,6 +113,10 @@ pub const TAB_GROUP_ID: &str = "quadpad:tabgroup";
 
 /// Addresses the status bar shown below the editor.
 const STATUS_BAR_ID: &str = "quadpad:status-bar";
+
+/// The `:`/`/`/`?` prompt and message row — see
+/// [`Scratchpad::command_line_descriptor`].
+const COMMAND_LINE_ID: &str = "quadpad:command-line";
 
 /// Addresses the Ctrl+F/Ctrl+H find/replace overlay.
 const FIND_REPLACE_ID: &str = "quadpad:find-replace";
@@ -772,6 +787,19 @@ impl Tab {
         })
     }
 
+    /// vim's report after a write: `"notes.txt" 12L, 340B written`, for
+    /// `path` or else this tab's own file. `None` with neither.
+    fn written_message(&self, path: Option<&std::path::Path>) -> Option<String> {
+        let name = path.or(self.path.as_deref())?.file_name()?;
+        let text = self.editor.text();
+        Some(format!(
+            "\"{}\" {}L, {}B written",
+            name.to_string_lossy(),
+            text.lines().count(),
+            self.encode_bytes().len()
+        ))
+    }
+
     /// Ctrl+S/Ctrl+Shift+S, once the bytes are actually on disk at
     /// `path`: records it as this tab's file (so the next Ctrl+S has
     /// somewhere to go with no dialog), clears [`Self::restored_dirty`]
@@ -899,6 +927,10 @@ struct Scratchpad {
     /// Set while the settings file can't be read — see
     /// [`settings_notice`].
     settings_notice: Option<String>,
+    /// What the last `:` command quadpad ran itself had to report — an
+    /// error, or what `:w` wrote. Shown like the editor's own
+    /// [`EditorWidget::message`] and, like it, gone at the next key.
+    ex_message: Option<String>,
     /// Whether every tab's editor soft-wraps long lines at the viewport
     /// edge — new tabs start with it, and [`Self::set_word_wrap`]
     /// switches every open tab.
@@ -917,6 +949,7 @@ impl Scratchpad {
             recovery_notice: None,
             keymap,
             settings_notice: None,
+            ex_message: None,
             word_wrap: false,
         }
     }
@@ -960,6 +993,7 @@ impl Scratchpad {
             recovery_notice: loaded.index_recovered.then_some(RECOVERY_NOTICE),
             keymap,
             settings_notice: None,
+            ex_message: None,
             word_wrap: false,
         }
     }
@@ -1386,13 +1420,9 @@ impl Scratchpad {
     /// and line-ending segments before ever touching `Ln`/`Col` —
     /// encoding, the (clickable) line-ending summary, and `Ln N, Col M`.
     ///
-    /// While Ctrl+G's built-in `:` command line is open (see
-    /// [`Command::GoToLine`]), the right side shows its
-    /// glyph plus whatever has been typed so far instead — the same
-    /// full-replacement `examples/common/editor_widget.rs` itself uses
-    /// for `EditorWidget::prompt_kind`/`prompt_input`, since the prompt
-    /// and the cursor position are never both relevant at once (the
-    /// prompt hasn't moved the cursor yet).
+    /// Without a command-line row of its own (see
+    /// [`Self::has_command_line_row`]) a message from the editor or a `:`
+    /// command follows the keymap on the left.
     fn status_bar_descriptor(&self) -> quadraui::StatusBar {
         let tab = self.active_tab();
         let segment = |text: String, action_id: Option<WidgetId>| StatusBarSegment {
@@ -1410,29 +1440,70 @@ impl Scratchpad {
         if !mode.is_empty() {
             left.push(segment(format!(" {mode} "), None));
         }
-        let right = if let (Some(kind), Some(input)) =
-            (tab.editor.prompt_kind(), tab.editor.prompt_input())
+        if !self.has_command_line_row()
+            && let Some(message) = self.message()
         {
-            vec![segment(format!(" {}{input} ", kind.glyph()), None)]
-        } else {
-            let pos = tab
-                .editor
-                .selections()
-                .map(|s| s.primary().head)
-                .unwrap_or_default();
-            vec![
-                segment(format!(" {} ", tab.encoding.label()), None),
-                segment(
-                    format!(" {} ", tab.line_endings.summary().label()),
-                    Some(WidgetId::new(LINE_ENDING_ACTION_ID)),
-                ),
-                segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
-            ]
-        };
+            left.push(segment(format!(" {message} "), None));
+        }
+        let pos = tab
+            .editor
+            .selections()
+            .map(|s| s.primary().head)
+            .unwrap_or_default();
+        let right = vec![
+            segment(format!(" {} ", tab.encoding.label()), None),
+            segment(
+                format!(" {} ", tab.line_endings.summary().label()),
+                Some(WidgetId::new(LINE_ENDING_ACTION_ID)),
+            ),
+            segment(format!(" Ln {}, Col {} ", pos.line + 1, pos.col + 1), None),
+        ];
         quadraui::StatusBar {
             id: WidgetId::new(STATUS_BAR_ID),
             left_segments: left,
             right_segments: right,
+        }
+    }
+
+    /// Whether the window keeps a row below the status bar for the
+    /// command line. Vim users look for it there, and a row that is
+    /// always present means the text never moves when a prompt opens.
+    fn has_command_line_row(&self) -> bool {
+        self.active_tab().editor.keymap_name() == VIM_KEYMAP_NAME
+    }
+
+    /// Whether an open prompt is painted over the status bar, because
+    /// there is no row for it: Go To Line under the VS Code keymap.
+    fn command_line_covers_status(&self) -> bool {
+        !self.has_command_line_row() && self.active_tab().editor.prompt_kind().is_some()
+    }
+
+    /// The message to show: a `:` command quadpad ran itself, else the
+    /// active editor's own.
+    fn message(&self) -> Option<&str> {
+        self.ex_message
+            .as_deref()
+            .or_else(|| self.active_tab().editor.message())
+    }
+
+    /// The active tab's open prompt (its `:`, `/` or `?` and what has
+    /// been typed, with the cursor), else the last message.
+    fn command_line_descriptor(&self) -> CommandLine {
+        let editor = &self.active_tab().editor;
+        let (text, cursor_offset) = match (editor.prompt_kind(), editor.prompt_input()) {
+            (Some(kind), Some(input)) => {
+                let glyph = kind.glyph().to_string();
+                let cursor = glyph.len() + editor.prompt_cursor().unwrap_or(input.len());
+                (format!("{glyph}{input}"), Some(cursor))
+            }
+            _ => (self.message().unwrap_or_default().to_string(), None),
+        };
+        CommandLine {
+            id: WidgetId::new(COMMAND_LINE_ID),
+            text,
+            cursor_offset,
+            right_align: false,
+            selection: None,
         }
     }
 }
@@ -1791,10 +1862,9 @@ impl QuadpadApp {
     /// keymap lands here: the status bar's keymap segment
     /// ([`Self::toggle_keymap`]), the Settings menu's Vim Mode item
     /// (`Command::ToggleKeymap`), and a `keymap.toggle`/`keymap.set`
-    /// [`Effect::HostCommand`] reaching the host from the active tab's
-    /// own ex command line (quadraui#3580's shared command ids, surfaced
-    /// by the `:set keymap=<name>`/`:set keymap!` ex forms — see
-    /// [`Self::apply_keymap_effects`]).
+    /// [`Effect::HostCommand`] from the active tab's own command line
+    /// (`:set keymap=<name>`, `:set keymap!` — see
+    /// [`Self::apply_keymap_command`]).
     fn set_keymap(&mut self, keymap: KeymapSetting) {
         self.settings.keymap = keymap;
         self.pad.set_keymap(keymap);
@@ -1811,46 +1881,191 @@ impl QuadpadApp {
         self.set_keymap(self.settings.keymap.toggled());
     }
 
-    /// Runs every `keymap.toggle`/`keymap.set` [`Effect::HostCommand`]
-    /// in `effects` the same way [`Self::toggle_keymap`] does — every
-    /// open tab switches and the choice is written to the settings
-    /// file. Reached after [`quadraui::app::EditorWidget::update`] on
-    /// the active tab, so typing `:set keymap=vim`, `:set keymap!` or
-    /// `:set keymap?` into that tab's own ex command line (reachable
-    /// once its keymap is Vim) reaches the same switch the status bar
-    /// and the Settings menu use — quadraui#3580's D-039 decision, which
-    /// every quadraui app wiring `KeymapCommand` follows. A bare `:set
-    /// keymap?` query ([`KeymapCommand::Query`]) switches nothing:
-    /// [`KeymapCommand::target`] returns `None` for it, and this crate
-    /// has nowhere to show the `keymap=<name>` report it would otherwise
-    /// ask for (quadpad's status bar already shows the active keymap at
-    /// all times). A name neither `vim` nor quadpad's own default
-    /// (`vscode`) — an app-specific third keymap this crate doesn't ship
-    /// — switches nothing either.
-    fn apply_keymap_effects(&mut self, effects: &[Effect]) {
-        for effect in effects {
-            let Effect::HostCommand(name, args) = effect else {
+    /// Runs the commands the active tab's editor left for quadpad after
+    /// an [`EditorWidget::update`]: `submitted` are what that call
+    /// returned (a `:` line the user just entered), and `sent` is what
+    /// [`EditorWidget::take_host_commands`] drained (a user mapping that
+    /// runs a `:` command, or a key the keymap has no use for). Only a
+    /// submitted line reports an unknown name, since nobody typed the
+    /// others.
+    fn run_host_commands(
+        &mut self,
+        submitted: Vec<Effect>,
+        sent: Vec<(String, Vec<String>)>,
+        backend: &mut dyn Backend,
+    ) -> Reaction {
+        let submitted = submitted.into_iter().filter_map(|effect| match effect {
+            Effect::HostCommand(name, args) => Some((name, args, true)),
+            _ => None,
+        });
+        let sent = sent.into_iter().map(|(name, args)| (name, args, false));
+        for (name, args, typed) in submitted.chain(sent) {
+            if self.apply_keymap_command(&name, &args) {
                 continue;
-            };
-            self.apply_keymap_command(name, args);
+            }
+            match ExCommand::parse(&name, &args) {
+                Ok(command) => {
+                    if self.run_ex(command, backend) == Reaction::Exit {
+                        return Reaction::Exit;
+                    }
+                }
+                Err(message) if typed => self.pad.ex_message = Some(message),
+                Err(_) => {}
+            }
         }
+        Reaction::Redraw
     }
 
-    /// Parses `name`/`args` as a [`KeymapCommand`] and, if it names a
-    /// keymap switch, runs it — shared by [`Self::apply_keymap_effects`]
-    /// and the keymap-driven commands
-    /// [`quadraui::app::EditorWidget::take_host_commands`] drains (a
-    /// user mapping's `:`-prefixed rhs running the same ex form through
-    /// a replayed key rather than a submitted command line).
-    fn apply_keymap_command(&mut self, name: &str, args: &[String]) {
+    /// Parses `name`/`args` as a [`KeymapCommand`] and, if it is one,
+    /// runs it: a switch goes through [`Self::set_keymap`], the same as
+    /// the status bar and the Settings menu, and `:set keymap?` reports
+    /// the current keymap. Returns whether it was a keymap command.
+    fn apply_keymap_command(&mut self, name: &str, args: &[String]) -> bool {
         let Some(cmd) = KeymapCommand::from_command(name, args) else {
-            return;
+            return false;
         };
         let current = self.pad.active_tab().editor.keymap_name();
         match cmd.target(current, "vscode") {
             Some(VIM_KEYMAP_NAME) => self.set_keymap(KeymapSetting::Vim),
             Some("vscode") => self.set_keymap(KeymapSetting::Vscode),
-            _ => {}
+            Some(other) => {
+                self.pad.ex_message = Some(format!("E474: Invalid argument: keymap={other}"));
+            }
+            None => self.pad.ex_message = Some(format!("keymap={current}")),
+        }
+        true
+    }
+
+    /// Runs one `:` command on the active tab.
+    fn run_ex(&mut self, command: ExCommand, backend: &mut dyn Backend) -> Reaction {
+        match command {
+            ExCommand::Write { path: None, .. } => {
+                self.ex_write(backend);
+            }
+            ExCommand::Write {
+                path: Some(path),
+                force,
+            } => {
+                // A buffer that already has a file writes a copy and
+                // keeps its own name; a scratchpad takes the new one.
+                let adopt = self.pad.active_tab().path.is_none();
+                self.ex_write_to(typed_path(&path), force, adopt);
+            }
+            ExCommand::SaveAs { path, force } => {
+                self.ex_write_to(typed_path(&path), force, true);
+            }
+            ExCommand::WriteAll => {
+                self.ex_write_all();
+            }
+            ExCommand::Quit { force } => return self.ex_quit(force),
+            ExCommand::WriteQuit => {
+                if self.ex_write(backend) {
+                    return self.ex_quit(false);
+                }
+            }
+            // Unsaved buffers come back at the next launch, so quitting
+            // never has to ask.
+            ExCommand::QuitAll => return Reaction::Exit,
+            ExCommand::WriteQuitAll => {
+                if self.ex_write_all() {
+                    return Reaction::Exit;
+                }
+            }
+            ExCommand::Edit(path) => {
+                let path = typed_path(&path);
+                if path.exists() {
+                    self.open_path(path, backend);
+                } else {
+                    self.pad.ex_message = Some(format!("Can't find file \"{}\"", path.display()));
+                }
+            }
+            ExCommand::New => return self.run(Command::New, backend),
+            ExCommand::NextTab => return self.run(Command::NextTab, backend),
+            ExCommand::PrevTab => return self.run(Command::PrevTab, backend),
+            ExCommand::SplitRight => return self.run(Command::SplitRight, backend),
+        }
+        Reaction::Redraw
+    }
+
+    /// `:w`: Ctrl+S, plus vim's report of what was written. Returns
+    /// whether the write happened.
+    fn ex_write(&mut self, backend: &mut dyn Backend) -> bool {
+        let saved = self.save_active(backend);
+        if saved {
+            self.pad.ex_message = self.pad.active_tab().written_message(None);
+        }
+        saved
+    }
+
+    /// `:w file` and `:saveas file`. An existing file other than the
+    /// tab's own needs `force`. With `adopt` the tab becomes that file;
+    /// without it the tab stays as it was and only a copy is written.
+    fn ex_write_to(&mut self, path: PathBuf, force: bool, adopt: bool) {
+        let tab = self.pad.active_tab();
+        let own = tab.path.as_deref().is_some_and(|p| same_file(p, &path));
+        if path.exists() && !own && !force {
+            self.pad.ex_message = Some("E13: File exists (add ! to override)".to_string());
+            return;
+        }
+        self.pad.ex_message = match persistence::save_file(&path, &tab.encode_bytes()) {
+            Ok(()) => {
+                let message = tab.written_message(Some(&path));
+                if adopt || own {
+                    let id = self.pad.active_tab_id();
+                    self.pad.mark_saved(id, path);
+                }
+                message
+            }
+            Err(err) => Some(format!("Can't write \"{}\": {err}", path.display())),
+        };
+    }
+
+    /// `:wa`: writes every tab that has a file and unsaved edits.
+    /// Scratchpads have nowhere to go and are kept anyway, so they are
+    /// skipped. Returns whether every write succeeded.
+    fn ex_write_all(&mut self) -> bool {
+        let ids: Vec<u64> = self.pad.tabs.iter().map(|t| t.id).collect();
+        let mut written = 0;
+        for id in ids {
+            let Some(tab) = self.pad.tab_by_id(id) else {
+                continue;
+            };
+            let Some(path) = tab.path.clone().filter(|_| tab.is_modified()) else {
+                continue;
+            };
+            if let Err(err) = persistence::save_file(&path, &tab.encode_bytes()) {
+                self.pad.ex_message = Some(format!("Can't write \"{}\": {err}", path.display()));
+                return false;
+            }
+            self.pad.mark_saved(id, path);
+            written += 1;
+        }
+        let files = if written == 1 { "file" } else { "files" };
+        self.pad.ex_message = Some(format!("{written} {files} written"));
+        true
+    }
+
+    /// `:q`: closes the active tab, and quits when it is the only one.
+    /// Unsaved edits refuse without `force`, unless another pane still
+    /// shows the same buffer. `force` discards them for good, the same
+    /// as Don't Save.
+    fn ex_quit(&mut self, force: bool) -> Reaction {
+        let id = self.pad.active_tab_id();
+        let shown_elsewhere = !self.pad.sibling_ids(id).is_empty();
+        let discard = self.pad.tab_is_modified(id) && !shown_elsewhere;
+        if discard && !force {
+            self.pad.ex_message =
+                Some("E37: No write since last change (add ! to override)".to_string());
+            return Reaction::Redraw;
+        }
+        let last = self.pad.tabs.len() == 1;
+        if !last || discard {
+            self.pad.force_close_tab(id);
+        }
+        if last {
+            Reaction::Exit
+        } else {
+            Reaction::Redraw
         }
     }
 
@@ -2770,11 +2985,7 @@ impl QuadpadApp {
         let effects = tab.editor.update(input);
         let host_commands = tab.editor.take_host_commands();
         tab.resync_line_endings();
-        self.apply_keymap_effects(&effects);
-        for (name, args) in host_commands {
-            self.apply_keymap_command(&name, &args);
-        }
-        Reaction::Redraw
+        self.run_host_commands(effects, host_commands, backend)
     }
 
     /// Tells every pane's active editor the size, in cells, of the body
@@ -2806,21 +3017,20 @@ impl QuadpadApp {
     /// left unclaimed: the same translation
     /// [`quadraui::app::EditorWidget::node`]'s own (private) `input_for`
     /// applies for a `View`-hosted editor, done by hand here since
-    /// nothing in this app is `View`-hosted. A `:set keymap=`/
-    /// `keymap.toggle`/`keymap.set` effect this key's own ex command
-    /// line submitted — or a user mapping's `:`-prefixed rhs ran — is
-    /// routed on to [`Self::apply_keymap_effects`]/
-    /// [`Self::apply_keymap_command`], the one case a key reaching the
-    /// editor can still change something outside it.
-    fn forward_key_to_editor(&mut self, key: Key, modifiers: Modifiers) {
+    /// nothing in this app is `View`-hosted. A `:` command the key
+    /// submitted that the editor doesn't run itself goes on to
+    /// [`Self::run_host_commands`].
+    fn forward_key_to_editor(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        backend: &mut dyn Backend,
+    ) -> Reaction {
         let tab = self.pad.active_tab_mut();
         let effects = tab.editor.update(EditorInput::key(key, modifiers));
         let host_commands = tab.editor.take_host_commands();
         tab.resync_line_endings();
-        self.apply_keymap_effects(&effects);
-        for (name, args) in host_commands {
-            self.apply_keymap_command(&name, &args);
-        }
+        self.run_host_commands(effects, host_commands, backend)
     }
 }
 
@@ -2999,7 +3209,8 @@ impl AppLogic for QuadpadApp {
     /// focused pane's active tab's own external-change warning), the
     /// split groups themselves (see [`Self::pane_frame`]'s own doc for
     /// why this app paints `TabGroup` and each pane's body by hand
-    /// rather than through a `View` tree), and the status bar. The
+    /// rather than through a `View` tree), the status bar, and under the
+    /// Vim keymap the command line below it. The
     /// find/replace overlay, when [`FindState::visible`], paints last,
     /// as its own [`ScreenLayout`] on top — [`ScreenLayout::draw`] only
     /// ever paints the surfaces it's given, never clearing the rest of
@@ -3052,7 +3263,17 @@ impl AppLogic for QuadpadApp {
             y += height;
         }
 
-        let status_rect = Rect::new(0.0, (viewport.height - lh).max(y), viewport.width, lh);
+        let command_line_height = if self.pad.has_command_line_row() {
+            lh
+        } else {
+            0.0
+        };
+        let status_rect = Rect::new(
+            0.0,
+            (viewport.height - command_line_height - lh).max(y),
+            viewport.width,
+            lh,
+        );
         let group_rect = Rect::new(0.0, y, viewport.width, (status_rect.y - y).max(0.0));
         let group = self.pad.build_tab_group();
         let painted = backend
@@ -3128,8 +3349,18 @@ impl AppLogic for QuadpadApp {
         }
         *self.pane_frame.borrow_mut() = frame;
 
-        let status = self.pad.status_bar_descriptor();
-        backend.draw_dyn(status_rect, &status, &());
+        let covers_status = self.pad.command_line_covers_status();
+        if !covers_status {
+            let status = self.pad.status_bar_descriptor();
+            backend.draw_dyn(status_rect, &status, &());
+        }
+        if covers_status || self.pad.has_command_line_row() {
+            let rect = Rect {
+                y: status_rect.y + command_line_height,
+                ..status_rect
+            };
+            backend.draw_dyn(rect, &self.pad.command_line_descriptor(), &());
+        }
 
         if self.find.visible {
             let mut panel = self.find.panel.clone();
@@ -3187,11 +3418,13 @@ impl AppLogic for QuadpadApp {
                 );
             }
         }
-        tree.push(
-            WidgetId::new(STATUS_BAR_ID),
-            frame.status_rect,
-            Box::new(self.pad.status_bar_descriptor()),
-        );
+        if !self.pad.command_line_covers_status() {
+            tree.push(
+                WidgetId::new(STATUS_BAR_ID),
+                frame.status_rect,
+                Box::new(self.pad.status_bar_descriptor()),
+            );
+        }
         if self.find.visible {
             tree.push(
                 self.find.panel.id,
@@ -3210,6 +3443,9 @@ impl AppLogic for QuadpadApp {
         // place left that can still save synchronously before the
         // window actually closes.
         let is_window_close = matches!(event, UiEvent::WindowClose);
+        if matches!(event, UiEvent::KeyPressed { .. } | UiEvent::CharTyped(_)) {
+            self.pad.ex_message = None;
+        }
         // `Scratchpad::snapshot` alone misses a pane split/move/merge or
         // a divider drag — none of those touch a tab's text, order or
         // active index. The layout is cloned alongside it so that
@@ -3276,14 +3512,10 @@ impl AppLogic for QuadpadApp {
                     // `UiEvent::FindReplace` above instead, ahead of ever
                     // reaching here, while it's focused): the focused pane's
                     // own editor gets it.
-                    None => {
-                        self.forward_key_to_editor(key, modifiers);
-                        Reaction::Redraw
-                    }
+                    None => self.forward_key_to_editor(key, modifiers, backend),
                 },
                 UiEvent::CharTyped(c) => {
-                    self.forward_key_to_editor(Key::Char(c), Modifiers::default());
-                    Reaction::Redraw
+                    self.forward_key_to_editor(Key::Char(c), Modifiers::default(), backend)
                 }
                 UiEvent::StatusBar(id, StatusBarEvent::SegmentClicked { id: seg_id })
                     if id == WidgetId::new(STATUS_BAR_ID) =>

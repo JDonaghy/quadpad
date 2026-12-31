@@ -6,6 +6,7 @@
 mod app;
 mod command;
 mod encoding;
+mod ex;
 mod find;
 mod layout;
 mod menu;
