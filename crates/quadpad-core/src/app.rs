@@ -19,6 +19,7 @@ use quadraui::{
     TextDisplayEvent, TextDisplayLine, UiEvent, WidgetId, resolve_bar_height,
 };
 use quadraui_editor::keymap::{KeymapCommand, VIM_KEYMAP_NAME};
+use quadraui_editor::view_option::{ViewOption, ViewOptionCommand};
 use quadraui_editor::{EditorHost, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos, Selection, Selections};
@@ -618,6 +619,15 @@ impl Tab {
         self.editor
             .selections()
             .is_some_and(|s| !s.primary().is_cursor())
+    }
+
+    /// Whether this tab's editor soft-wraps long lines.
+    fn wraps(&self) -> bool {
+        let view_id = self.editor.view_id();
+        self.editor
+            .session()
+            .view(view_id)
+            .is_some_and(|view| view.wrap())
     }
 
     /// Turns soft wrap on or off for this tab's editor. Turning it on
@@ -1951,7 +1961,7 @@ impl QuadpadApp {
         });
         let sent = sent.into_iter().map(|(name, args)| (name, args, false));
         for (name, args, typed) in submitted.chain(sent) {
-            if self.apply_keymap_command(&name, &args) {
+            if self.apply_keymap_command(&name, &args) || self.adopt_view_option(&name, &args) {
                 continue;
             }
             match ExCommand::parse(&name, &args) {
@@ -1985,6 +1995,45 @@ impl QuadpadApp {
             None => self.pad.ex_message = Some(format!("keymap={current}")),
         }
         true
+    }
+
+    /// Carries `:set number` and `:set wrap` from the active editor, which
+    /// has already applied them to itself, to every other tab and the
+    /// settings file. Returns whether `name`/`args` was such a command.
+    fn adopt_view_option(&mut self, name: &str, args: &[String]) -> bool {
+        let Some(cmd) = ViewOptionCommand::from_command(name, args) else {
+            return false;
+        };
+        if matches!(cmd, ViewOptionCommand::Query(_)) {
+            return true;
+        }
+        let tab = self.pad.active_tab();
+        match cmd.option() {
+            ViewOption::Number => self.set_line_numbers(tab.editor.line_numbers()),
+            ViewOption::Wrap => self.set_word_wrap(tab.wraps()),
+        }
+        true
+    }
+
+    /// Runs the vim chords that act on files: `ZZ` is `:x` and `ZQ` is
+    /// `:q!`. `declined` is what [`EditorWidget::take_unhandled_keys`]
+    /// drained.
+    fn run_unhandled_keys(
+        &mut self,
+        declined: &[Vec<(Key, Modifiers)>],
+        backend: &mut dyn Backend,
+    ) -> Reaction {
+        for chord in declined {
+            let command = match chord.as_slice() {
+                [(Key::Char('Z'), _), (Key::Char('Z'), _)] => ExCommand::WriteQuit,
+                [(Key::Char('Z'), _), (Key::Char('Q'), _)] => ExCommand::Quit { force: true },
+                _ => continue,
+            };
+            if self.run_ex(command, backend) == Reaction::Exit {
+                return Reaction::Exit;
+            }
+        }
+        Reaction::Redraw
     }
 
     /// Runs one `:` command on the active tab.
@@ -2124,8 +2173,14 @@ impl QuadpadApp {
     /// every tab and writes it to the settings file (when there is one),
     /// like [`Self::toggle_keymap`].
     fn toggle_word_wrap(&mut self) {
-        self.settings.word_wrap = !self.settings.word_wrap;
-        self.pad.set_word_wrap(self.settings.word_wrap);
+        self.set_word_wrap(!self.settings.word_wrap);
+    }
+
+    /// Soft wrap on or off for every tab, written to the settings file
+    /// (when there is one).
+    fn set_word_wrap(&mut self, wrap: bool) {
+        self.settings.word_wrap = wrap;
+        self.pad.set_word_wrap(wrap);
         if let Some(dir) = &self.data_dir
             && settings::save(dir, &self.settings).is_ok()
         {
@@ -2136,8 +2191,14 @@ impl QuadpadApp {
     /// View > Line Numbers: flips the gutter for every tab and writes the
     /// choice to the settings file (when there is one).
     fn toggle_line_numbers(&mut self) {
-        self.settings.line_numbers = !self.settings.line_numbers;
-        self.pad.set_line_numbers(self.settings.line_numbers);
+        self.set_line_numbers(!self.settings.line_numbers);
+    }
+
+    /// Line numbers on or off for every tab, written to the settings file
+    /// (when there is one).
+    fn set_line_numbers(&mut self, line_numbers: bool) {
+        self.settings.line_numbers = line_numbers;
+        self.pad.set_line_numbers(line_numbers);
         if let Some(dir) = &self.data_dir
             && settings::save(dir, &self.settings).is_ok()
         {
@@ -3095,8 +3156,12 @@ impl QuadpadApp {
         let tab = self.pad.active_tab_mut();
         let effects = tab.editor.update(EditorInput::key(key, modifiers));
         let host_commands = tab.editor.take_host_commands();
+        let declined = tab.editor.take_unhandled_keys();
         tab.resync_line_endings();
-        self.run_host_commands(effects, host_commands, backend)
+        if self.run_host_commands(effects, host_commands, backend) == Reaction::Exit {
+            return Reaction::Exit;
+        }
+        self.run_unhandled_keys(&declined, backend)
     }
 }
 
