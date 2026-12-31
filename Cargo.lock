@@ -2516,7 +2516,7 @@ dependencies = [
 [[package]]
 name = "quadraui"
 version = "0.26.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "arboard",
  "block2",
@@ -2554,7 +2554,7 @@ dependencies = [
 [[package]]
 name = "quadraui-edit"
 version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "quadraui-text",
 ]
@@ -2562,7 +2562,7 @@ dependencies = [
 [[package]]
 name = "quadraui-editor"
 version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "quadraui-edit",
  "quadraui-syntax",
@@ -2574,7 +2574,7 @@ dependencies = [
 [[package]]
 name = "quadraui-syntax"
 version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "codebook-tree-sitter-latex",
  "quadraui-text",
@@ -2604,7 +2604,7 @@ dependencies = [
 [[package]]
 name = "quadraui-text"
 version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -2612,7 +2612,7 @@ dependencies = [
 [[package]]
 name = "quadraui-vim"
 version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=f1206795c699d77e06e9fc539d6ccb5442ddd04f#f1206795c699d77e06e9fc539d6ccb5442ddd04f"
+source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
 dependencies = [
  "fancy-regex",
  "quadraui-text",

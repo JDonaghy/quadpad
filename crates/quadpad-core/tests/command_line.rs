@@ -207,3 +207,67 @@ fn vs_code_mode_borrows_the_status_bar_row() {
     assert!(last(&tui).contains("E492: Not an editor command: nosuch"));
     assert!(last(&tui).contains("Ln 1, Col 1"));
 }
+
+#[test]
+fn shift_z_twice_writes_and_closes() {
+    on_both(&[("a.txt", "alpha"), ("b.txt", "beta")], |d, dir, label| {
+        d.keys("xZZ");
+        assert_eq!(read(dir.join("b.txt")), "eta", "{label}");
+        assert!(!d.has("eta"), "{label}: b.txt closed");
+        assert!(d.has("alpha"), "{label}: a.txt is active");
+    });
+}
+
+#[test]
+fn shift_z_q_closes_without_writing() {
+    on_both(&[("a.txt", "alpha"), ("b.txt", "beta")], |d, dir, label| {
+        d.keys("xZQ");
+        assert_eq!(read(dir.join("b.txt")), "beta", "{label}: untouched");
+        assert!(d.has("alpha"), "{label}: a.txt is active");
+        assert!(!d.has("E37"), "{label}: nothing is refused");
+    });
+}
+
+#[test]
+fn shift_z_twice_is_text_in_insert_mode() {
+    on_both(&[("a.txt", "alpha")], |d, _, label| {
+        d.keys("iZZ");
+        assert!(d.has("ZZalpha"), "{label}");
+    });
+}
+
+#[test]
+fn a_visual_mode_search_shows_what_is_typed() {
+    on_both(&[("a.txt", "alpha beta")], |d, _, label| {
+        d.keys("v/bet");
+        assert!(d.has("/bet"), "{label}");
+    });
+}
+
+/// `:set` reaches the tab it was typed in, the other tabs and the
+/// settings file, and asking for the value changes nothing.
+#[test]
+fn set_number_and_wrap_apply_everywhere_and_are_remembered() {
+    let long = format!("{}tail", "word ".repeat(40));
+    let files = [("a.txt", long.as_str()), ("b.txt", "beta")];
+    on_both(&files, |d, dir, label| {
+        let settings = || read(dir.join("data").join("settings.json"));
+        d.enter(":set nonumber wrap");
+        assert!(!d.has("E518"), "{label}");
+        assert!(settings().contains("\"line_numbers\": false"), "{label}");
+        assert!(settings().contains("\"word_wrap\": true"), "{label}");
+        d.enter(":set number?");
+        assert!(d.has("nonumber"), "{label}: the value is reported");
+        assert!(settings().contains("\"line_numbers\": false"), "{label}");
+
+        d.enter(":q");
+        // GTK reports a painted line whole, clipped or not, so only the
+        // TUI can tell whether a.txt wraps.
+        let tui = label == "TUI";
+        assert!(!tui || d.has("tail"), "{label}: a.txt wraps too");
+        d.enter(":set number! nowrap");
+        assert!(settings().contains("\"line_numbers\": true"), "{label}");
+        assert!(settings().contains("\"word_wrap\": false"), "{label}");
+        assert!(!tui || !d.has("tail"), "{label}: wrap is off again");
+    });
+}

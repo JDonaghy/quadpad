@@ -18,11 +18,11 @@ publish = false
 # with the 0.2 editor crates, whose EditorWidget reports the open prompt's
 # own cursor for the command line). The pin moves to crates.io
 # versions once quadraui reaches its MVP release.
-quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
-quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
-quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
-quadraui-syntax = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
-quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
-quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "f1206795c699d77e06e9fc539d6ccb5442ddd04f" }
+quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui-syntax = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
 
 quadpad-core = { path = "crates/quadpad-core" }
