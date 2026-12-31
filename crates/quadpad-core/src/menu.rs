@@ -14,7 +14,7 @@ pub const MENU_BAR_ID: &str = "quadpad:menu-bar";
 /// The live app/editor state every menu's items check themselves
 /// against: the Edit menu's Undo/Redo/Cut/Copy disable without history
 /// or a selection, and the View/Settings menus' checkable items
-/// (Word Wrap, Markdown Preview, Vim Mode) show their current on/off
+/// (Word Wrap, Line Numbers, Markdown Preview, Vim Mode) show their current on/off
 /// state. `Default` (every field `false`) is right for a fresh tab with
 /// no history, no selection, and every toggle off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct MenuState {
     pub can_redo: bool,
     pub has_selection: bool,
     pub word_wrap: bool,
+    pub line_numbers: bool,
     pub markdown_preview: bool,
     pub vim_mode: bool,
 }
@@ -86,6 +87,7 @@ const SEARCH_ITEMS: &[Option<Command>] = &[
 /// what "convert" means.
 const VIEW_ITEMS: &[Option<Command>] = &[
     Some(Command::ToggleWordWrap),
+    Some(Command::ToggleLineNumbers),
     None,
     Some(Command::ZoomIn),
     Some(Command::ZoomOut),
@@ -136,10 +138,11 @@ fn disabled_for(command: Command, state: MenuState) -> bool {
 
 /// `command`'s checkbox state, given `state`'s current values, or `None`
 /// for a command with no on/off state of its own — every command
-/// outside Word Wrap/Markdown Preview/Vim Mode.
+/// outside Word Wrap/Line Numbers/Markdown Preview/Vim Mode.
 fn checked_for(command: Command, state: MenuState) -> Option<bool> {
     match command {
         Command::ToggleWordWrap => Some(state.word_wrap),
+        Command::ToggleLineNumbers => Some(state.line_numbers),
         Command::ToggleMarkdownPreview => Some(state.markdown_preview),
         Command::ToggleKeymap => Some(state.vim_mode),
         _ => None,
@@ -199,7 +202,7 @@ pub fn search_menu() -> MenuDef {
     )
 }
 
-/// The View menu, with Word Wrap and Markdown Preview checked per
+/// The View menu, with Word Wrap, Line Numbers and Markdown Preview checked per
 /// `state`.
 pub fn view_menu(state: MenuState) -> MenuDef {
     menu_def("quadpad:menu:view", "&View", VIEW_ITEMS, state)
@@ -231,6 +234,7 @@ mod tests {
             can_redo: true,
             has_selection: true,
             word_wrap: true,
+            line_numbers: true,
             markdown_preview: true,
             vim_mode: true,
         };
@@ -356,6 +360,23 @@ mod tests {
         assert_eq!(item_for(&menu, Command::ToggleWordWrap).checked, Some(true));
         assert_eq!(
             item_for(&menu, Command::ToggleMarkdownPreview).checked,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn line_numbers_shows_checked_only_when_on() {
+        let off = view_menu(MenuState::default());
+        assert_eq!(
+            item_for(&off, Command::ToggleLineNumbers).checked,
+            Some(false)
+        );
+        let on = view_menu(MenuState {
+            line_numbers: true,
+            ..MenuState::default()
+        });
+        assert_eq!(
+            item_for(&on, Command::ToggleLineNumbers).checked,
             Some(true)
         );
     }

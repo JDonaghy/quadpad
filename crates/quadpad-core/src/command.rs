@@ -49,6 +49,8 @@ pub enum Command {
     InsertDateTime,
     /// Turn soft word wrap on or off for every tab.
     ToggleWordWrap,
+    /// Show or hide the line-number gutter in every tab.
+    ToggleLineNumbers,
     /// Make the editor font one step larger.
     ZoomIn,
     /// Make the editor font one step smaller.
@@ -98,6 +100,7 @@ impl Command {
         Command::GoToLine,
         Command::InsertDateTime,
         Command::ToggleWordWrap,
+        Command::ToggleLineNumbers,
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomReset,
@@ -132,6 +135,7 @@ impl Command {
             Command::GoToLine => "Go To Line…",
             Command::InsertDateTime => "Time/Date",
             Command::ToggleWordWrap => "Word Wrap",
+            Command::ToggleLineNumbers => "Line Numbers",
             Command::ZoomIn => "Zoom In",
             Command::ZoomOut => "Zoom Out",
             Command::ZoomReset => "Restore Default Zoom",
@@ -184,6 +188,7 @@ impl Command {
             Command::NextTab => "Ctrl+Tab",
             Command::PrevTab => "Ctrl+Shift+Tab",
             Command::CycleLineEnding
+            | Command::ToggleLineNumbers
             | Command::ToggleKeymap
             | Command::CycleFont
             | Command::Quit => return None,
@@ -214,7 +219,11 @@ impl Command {
     pub fn is_menu_only(self) -> bool {
         matches!(
             self,
-            Command::CycleLineEnding | Command::ToggleKeymap | Command::CycleFont | Command::Quit
+            Command::CycleLineEnding
+                | Command::ToggleLineNumbers
+                | Command::ToggleKeymap
+                | Command::CycleFont
+                | Command::Quit
         )
     }
 
