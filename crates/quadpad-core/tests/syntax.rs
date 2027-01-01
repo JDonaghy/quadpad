@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use quadpad_core::QuadpadApp;
+use quadraui::Reaction;
 use quadraui::testing::ConformanceDriver;
 use quadraui::tui::testing::TuiDriver;
 
@@ -53,4 +54,29 @@ fn typing_keeps_the_colours_in_step() {
         tui.press_named(quadraui::NamedKey::Backspace);
     }
     assert_eq!(colours(&tui), before);
+}
+
+/// A file too big to parse in one slice opens as plain text, and the
+/// colours arrive from the idle ticks that follow, in the background tab
+/// as well as the active one.
+#[test]
+fn a_large_file_gets_its_colours_from_ticks() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let text = format!("{CODE}\n").repeat(300 * 1024 / CODE.len());
+    let paths = ["a.rs", "b.rs"].map(|name| dir.path().join(name));
+    for path in &paths {
+        std::fs::write(path, &text).expect("fixture");
+    }
+    let mut tui = TuiDriver::new(QuadpadApp::new().with_cli_args(paths), 60, 10);
+    assert_eq!(colours(&tui), 1, "the first parse is still unfinished");
+
+    let mut ticks = 0;
+    while tui.tick() != Reaction::Continue {
+        ticks += 1;
+        assert!(ticks < 10_000, "the parse never finished");
+    }
+    assert!(colours(&tui) > 1);
+
+    tui.click_text("a.rs");
+    assert!(colours(&tui) > 1, "the background tab finished too");
 }

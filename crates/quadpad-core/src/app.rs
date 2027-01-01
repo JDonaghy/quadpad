@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::compose::TabDropInstruction;
@@ -79,10 +79,24 @@ fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// The largest buffer, in bytes, that gets syntax highlighting. The
-/// first parse runs while the file opens, so past this size plain text
-/// that opens at once is the better trade.
+/// The largest buffer, in bytes, that gets syntax highlighting. Every
+/// edit past this size would spend its whole parse budget and leave the
+/// colours trailing behind the typing, so plain text is the better trade.
 const MAX_HIGHLIGHTED_BYTES: usize = 1024 * 1024;
+
+/// How long [`QuadpadApp::tick`] leaves the event loop free between two
+/// slices of an unfinished parse, so typing stays ahead of it.
+const SYNTAX_SLICE_GAP: Duration = Duration::from_millis(10);
+
+/// What [`Scratchpad::continue_syntax`] did.
+enum SyntaxProgress {
+    /// No tab has an unfinished parse.
+    Idle,
+    /// The parse needs more slices.
+    Pending,
+    /// The parse is complete, so that tab's colours are current.
+    Finished,
+}
 
 /// The file a `:` command's argument names: a leading `~/` is the home
 /// directory, and a relative path is resolved by [`absolute_path`].
@@ -1154,6 +1168,26 @@ impl Scratchpad {
         let id = self.active_tab_id();
         self.tab_by_id_mut(id)
             .expect("every pane's tabs are ids of tabs in Self::tabs")
+    }
+
+    /// Gives one unfinished syntax parse its next slice: the active tab's
+    /// if it has one, so the text being looked at is coloured first, else
+    /// any other tab's.
+    fn continue_syntax(&mut self) -> SyntaxProgress {
+        let active = self.active_tab_id();
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter(|tab| tab.editor.pending_syntax())
+            .min_by_key(|tab| tab.id != active)
+        else {
+            return SyntaxProgress::Idle;
+        };
+        if tab.editor.continue_pending_syntax() {
+            SyntaxProgress::Finished
+        } else {
+            SyntaxProgress::Pending
+        }
     }
 
     /// Ctrl+N: opens a new unnamed scratchpad right after the focused
@@ -2335,12 +2369,28 @@ impl QuadpadApp {
     /// Writes the current state now, regardless of the debounce
     /// deadline — [`Self::drop`] calls this so closing the window or
     /// quitting never discards whatever hasn't been auto-saved yet, and
-    /// [`Self::tick`] calls it once the deadline has actually passed.
+    /// [`Self::save_if_due`] calls it once the deadline has actually passed.
     fn flush(&mut self) {
         let Some(store) = &self.store else { return };
         let (tabs, active, next_id) = self.pad.snapshot();
         store.save_with_layout(&tabs, active, next_id, Some(&self.pad.layout));
         self.debounce.clear();
+    }
+
+    /// Writes the debounced save once `SAVE_DEBOUNCE` has elapsed since
+    /// the last edit, and otherwise says how long until it will have —
+    /// so a save happens promptly after the user stops typing rather
+    /// than waiting on a backend's own idle-poll cadence (up to 250ms
+    /// longer per [`AppLogic::tick`]'s own doc table). `None` when
+    /// nothing is waiting to be saved.
+    fn save_if_due(&mut self) -> Option<Duration> {
+        self.store.as_ref()?;
+        let now = Instant::now();
+        if self.debounce.should_flush(now) {
+            self.flush();
+            return None;
+        }
+        self.debounce.remaining(now)
     }
 
     /// The focused pane's own editor rect, for anchoring the find/
@@ -3729,23 +3779,17 @@ impl AppLogic for QuadpadApp {
         reaction
     }
 
-    /// Writes the debounced save once `SAVE_DEBOUNCE` has elapsed since
-    /// the last edit, and otherwise asks to be woken right when it will
-    /// have — so a save happens promptly after the user stops typing
-    /// rather than waiting on a backend's own idle-poll cadence (up to
-    /// 250ms longer per [`AppLogic::tick`]'s own doc table).
+    /// Gives an unfinished syntax parse its next slice and writes the
+    /// debounced save once it is due, then asks to be woken for whichever
+    /// of the two needs it first.
     fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
-        if self.store.is_none() {
-            return Reaction::Continue;
-        }
-        let now = Instant::now();
-        if self.debounce.should_flush(now) {
-            self.flush();
-            return Reaction::Continue;
-        }
-        match self.debounce.remaining(now) {
-            Some(remaining) => Reaction::RedrawAfter(remaining),
-            None => Reaction::Continue,
+        let save = self.save_if_due();
+        match self.pad.continue_syntax() {
+            SyntaxProgress::Finished => Reaction::Redraw,
+            SyntaxProgress::Pending => Reaction::RedrawAfter(
+                save.map_or(SYNTAX_SLICE_GAP, |save| save.min(SYNTAX_SLICE_GAP)),
+            ),
+            SyntaxProgress::Idle => save.map_or(Reaction::Continue, Reaction::RedrawAfter),
         }
     }
 }

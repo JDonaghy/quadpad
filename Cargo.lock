@@ -2515,8 +2515,8 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.26.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.27.0"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "arboard",
  "block2",
@@ -2553,16 +2553,16 @@ dependencies = [
 
 [[package]]
 name = "quadraui-edit"
-version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.2.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "quadraui-text",
 ]
 
 [[package]]
 name = "quadraui-editor"
-version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.2.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "quadraui-edit",
  "quadraui-syntax",
@@ -2573,8 +2573,8 @@ dependencies = [
 
 [[package]]
 name = "quadraui-syntax"
-version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.2.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "codebook-tree-sitter-latex",
  "quadraui-text",
@@ -2599,20 +2599,21 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "web-time",
 ]
 
 [[package]]
 name = "quadraui-text"
-version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.2.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "quadraui-vim"
-version = "0.2.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=ffde536d197e61a9b8201b497033e39910940dfe#ffde536d197e61a9b8201b497033e39910940dfe"
+version = "0.2.1"
+source = "git+https://github.com/JDonaghy/quadraui?rev=888de1b7ec0b1600dd58d67653651a8d1d8c9505#888de1b7ec0b1600dd58d67653651a8d1d8c9505"
 dependencies = [
  "fancy-regex",
  "quadraui-text",
@@ -3789,6 +3790,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
