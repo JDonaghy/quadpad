@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/quadpad-core"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JDonaghy/quadpad"
@@ -18,11 +18,11 @@ publish = false
 # with the 0.2 editor crates, whose EditorWidget reports the open prompt's
 # own cursor for the command line). The pin moves to crates.io
 # versions once quadraui reaches its MVP release.
-quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
-quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
-quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
-quadraui-syntax = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
-quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
-quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "ffde536d197e61a9b8201b497033e39910940dfe" }
+quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
+quadraui-edit = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
+quadraui-editor = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
+quadraui-syntax = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
+quadraui-text = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
+quadraui-vim = { git = "https://github.com/JDonaghy/quadraui", rev = "888de1b7ec0b1600dd58d67653651a8d1d8c9505" }
 
 quadpad-core = { path = "crates/quadpad-core" }
